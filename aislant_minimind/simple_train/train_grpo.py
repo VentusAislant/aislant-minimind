@@ -69,130 +69,6 @@ def calculate_rewards(prompts, responses, reward_model):
     return rewards
 
 
-def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
-    for step, batch in enumerate(loader, start=start_step + 1):
-        prompts = batch['prompt']  # list[str], length B
-        prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
-                                  padding_side="left", add_special_tokens=False).to(args.device)
-        if args.max_seq_len:
-            prompt_inputs["input_ids"] = prompt_inputs["input_ids"][:, -args.max_seq_len:]
-            prompt_inputs["attention_mask"] = prompt_inputs["attention_mask"][:, -args.max_seq_len:]
-
-        rollout_result = rollout_engine.rollout(
-            prompt_ids=prompt_inputs["input_ids"],
-            attention_mask=prompt_inputs["attention_mask"],
-            num_generations=args.num_generations,
-            max_new_tokens=args.max_gen_len,
-            temperature=0.8,
-        )
-        outputs = rollout_result.output_ids
-        completion_ids = rollout_result.completion_ids
-        completions = rollout_result.completions
-        old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()
-        prompt_lens = rollout_result.prompt_lens.to(args.device)
-        full_mask = (outputs != tokenizer.pad_token_id).long()
-        logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
-        full_mask.scatter_(1, logp_pos + 1, rollout_result.completion_mask.to(args.device, dtype=full_mask.dtype))
-
-        rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
-
-        with autocast_ctx:
-            res = model(outputs, attention_mask=full_mask)
-            aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
-            per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
-
-        with torch.no_grad():
-            ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
-
-        if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
-            for i in range(len(prompts)):
-                Logger(f"[DEBUG] step={step}, sample[{i}]")
-                Logger('-'*100)
-                Logger(f"{'=' * 30} [DEBUG] sample[{i}] CONTEXT_BEGIN {'=' * 30}")
-                Logger(prompts[i])
-                Logger(f"{'=' * 31} [DEBUG] sample[{i}] CONTEXT_END {'=' * 31}")
-                for j in range(args.num_generations):
-                    idx = i * args.num_generations + j
-                    Logger(f"{'=' * 28} [DEBUG] gen[{j}] RESPONSE_BEGIN {'=' * 28}")
-                    Logger(completions[idx])
-                    Logger(f"{'=' * 29} [DEBUG] gen[{j}] RESPONSE_END {'=' * 29}")
-                    Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
-                Logger('='*100)
-
-        grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
-        mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
-        std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
-        advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
-
-        completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
-        is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
-        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
-        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
-        completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
-
-        kl_div = ref_per_token_logps - per_token_logps
-        per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
-        ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
-        if args.loss_type == "cispo":
-            clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
-            per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
-        else:
-            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
-            per_token_loss1 = ratio * advantages.unsqueeze(1)
-            per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
-            per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
-        policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
-        loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
-        loss.backward()
-
-        if step % args.accumulation_steps == 0 or step == iters:
-            if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad()
-
-        if step % args.log_interval == 0 or step == iters:
-            policy_loss_val = loss.item() * args.accumulation_steps
-            current_aux_loss = aux_loss.item()
-            avg_reward_val = rewards.mean().item()
-            avg_len_val = completion_mask.sum(dim=1).float().mean().item()
-            kl_ref_val = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(completion_mask.sum().item(), 1)
-            advantages_mean_val = advantages.mean().item()
-            advantages_std_val = advantages.std().item()
-            current_lr = optimizer.param_groups[0]['lr']
-
-            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), '
-                   f'Reward: {avg_reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, '
-                   f'Adv Std: {advantages_std_val:.4f}, Adv Mean: {advantages_mean_val:.4f}, '
-                   f'Actor Loss: {policy_loss_val:.4f}, Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
-
-            if wandb and is_main_process():
-                wandb.log({
-                    "reward": avg_reward_val,
-                    "kl_ref": kl_ref_val,
-                    "advantages_std": advantages_std_val,
-                    "advantages_mean": advantages_mean_val,
-                    "policy_loss": policy_loss_val,
-                    "avg_response_len": avg_len_val,
-                    "learning_rate": current_lr
-                })
-
-        if step == iters and is_main_process():
-            model.eval()
-            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
-            raw_model = getattr(raw_model, '_orig_mod', raw_model)
-            args.output_dir.mkdir(parents=True, exist_ok=True)
-            raw_model.save_pretrained(args.output_dir, safe_serialization=True)
-            tokenizer.save_pretrained(args.output_dir)
-            model.train()
-
-        if step % args.save_interval == 0 or step == iters: rollout_engine.update_policy(model)
-
-        del prompt_inputs, outputs, completion_ids, per_token_logps, ref_per_token_logps
-        del completions, rewards, grouped_rewards, mean_r, std_r, advantages, completion_mask, completion_pad_mask, prompt_lens, logp_pos
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MiniMind GRPO (Group Relative Policy Optimization)")
     parser.add_argument("--model_path", type=str, required=True, help="SFT 模型 Hugging Face 目录")
@@ -205,7 +81,7 @@ if __name__ == "__main__":
     parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
-    parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
+    parser.add_argument("--policy_sync_interval", type=int, default=10, help="SGLang rollout 模型权重同步间隔")
     parser.add_argument('--max_seq_len', default=768, type=int, help="Prompt最大长度")
     parser.add_argument("--max_gen_len", type=int, default=1024, help="生成的最大长度")
     parser.add_argument("--data_path", type=str, required=True, help="RLAIF 数据路径")
@@ -231,22 +107,22 @@ if __name__ == "__main__":
     local_rank = init_distributed_mode()
     args.device = f"cuda:{local_rank}" if torch.cuda.is_available() and dist.is_initialized() else ("cuda" if torch.cuda.is_available() else "cpu")
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
-    
+
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     ckp_data = None
-    
+
     # ========== 3. 设置混合精度 ==========
     device_type = "cuda" if "cuda" in args.device else "cpu"
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
     autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    
+
     # ========== 4. 配wandb ==========
     wandb = None
     if args.use_wandb and is_main_process():
         import wandb
         wandb_run_name = f"MiniMind-GRPO-Epoch-{args.epochs}-BS-{args.batch_size}-LR-{args.learning_rate}"
         wandb.init(project=args.wandb_project, name=wandb_run_name, mode="offline")
-    
+
     # ========== 5. 初始化模型和数据 ==========
     # Policy模型
     model = MiniMindForCausalLM.from_pretrained(args.model_path).to(args.device)
@@ -276,7 +152,7 @@ if __name__ == "__main__":
     iters = len(loader_for_count)
     total_optimizer_steps = math.ceil(iters / args.accumulation_steps) * args.epochs
     scheduler = CosineAnnealingLR(optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10)
-    
+
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0
     if ckp_data:
@@ -285,7 +161,7 @@ if __name__ == "__main__":
         scheduler.load_state_dict(ckp_data['scheduler'])
         start_epoch = ckp_data['epoch']
         start_step = ckp_data.get('step', 0)
-    
+
     # ========== 7. 编译和分布式包装 ==========
     if args.use_compile == 1:
         model = torch.compile(model)
@@ -293,8 +169,9 @@ if __name__ == "__main__":
     if dist.is_initialized():
         # 同 train_ppo：RoPE buffer 各 rank 一致，每步广播纯属浪费
         model = DistributedDataParallel(model, device_ids=[local_rank], broadcast_buffers=False)
-    rollout_engine.update_policy(model)
-    
+    if args.rollout_engine == "sglang":
+        rollout_engine.update_policy(model)
+
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
@@ -302,12 +179,136 @@ if __name__ == "__main__":
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
-        if skip > 0: 
+        if skip > 0:
             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
-            grpo_train_epoch(epoch, loader, len(loader) + skip, rollout_engine, ref_model, reward_model, start_step, wandb, use_sglang = (args.rollout_engine == "sglang"))
-        else:
-            grpo_train_epoch(epoch, loader, len(loader), rollout_engine, ref_model, reward_model, 0, wandb, use_sglang = (args.rollout_engine == "sglang"))
-    
+        iters = len(loader) + skip
+        start_at = start_step if skip > 0 else 0
+        for step, batch in enumerate(loader, start=start_at + 1):
+            prompts = batch['prompt']  # list[str], length B
+            prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
+                                      padding_side="left", add_special_tokens=False).to(args.device)
+            if args.max_seq_len:
+                prompt_inputs["input_ids"] = prompt_inputs["input_ids"][:, -args.max_seq_len:]
+                prompt_inputs["attention_mask"] = prompt_inputs["attention_mask"][:, -args.max_seq_len:]
+
+            rollout_result = rollout_engine.rollout(
+                prompt_ids=prompt_inputs["input_ids"],
+                attention_mask=prompt_inputs["attention_mask"],
+                num_generations=args.num_generations,
+                max_new_tokens=args.max_gen_len,
+                temperature=0.8,
+            )
+            outputs = rollout_result.output_ids
+            completion_ids = rollout_result.completion_ids
+            completions = rollout_result.completions
+            old_per_token_logps = rollout_result.per_token_logps.to(args.device).detach()
+            prompt_lens = rollout_result.prompt_lens.to(args.device)
+            full_mask = (outputs != tokenizer.pad_token_id).long()
+            logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
+            full_mask.scatter_(1, logp_pos + 1, rollout_result.completion_mask.to(args.device, dtype=full_mask.dtype))
+
+            rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
+
+            with autocast_ctx:
+                res = model(outputs, attention_mask=full_mask)
+                aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+                per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+
+            with torch.no_grad():
+                ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+
+            if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
+                for i in range(len(prompts)):
+                    Logger(f"[DEBUG] step={step}, sample[{i}]")
+                    Logger('-'*100)
+                    Logger(f"{'=' * 30} [DEBUG] sample[{i}] CONTEXT_BEGIN {'=' * 30}")
+                    Logger(prompts[i])
+                    Logger(f"{'=' * 31} [DEBUG] sample[{i}] CONTEXT_END {'=' * 31}")
+                    for j in range(args.num_generations):
+                        idx = i * args.num_generations + j
+                        Logger(f"{'=' * 28} [DEBUG] gen[{j}] RESPONSE_BEGIN {'=' * 28}")
+                        Logger(completions[idx])
+                        Logger(f"{'=' * 29} [DEBUG] gen[{j}] RESPONSE_END {'=' * 29}")
+                        Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
+                    Logger('='*100)
+
+            grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
+            mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
+            std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
+            advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
+
+            completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
+            is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
+            eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
+            eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
+            completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
+
+            kl_div = ref_per_token_logps - per_token_logps
+            per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
+            ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
+            if args.loss_type == "cispo":
+                clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
+                per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+            else:
+                clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
+                per_token_loss1 = ratio * advantages.unsqueeze(1)
+                per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
+                per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+            policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
+            loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
+            loss.backward()
+
+            if step % args.accumulation_steps == 0 or step == iters:
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+
+            if step % args.log_interval == 0 or step == iters:
+                policy_loss_val = loss.item() * args.accumulation_steps
+                current_aux_loss = aux_loss.item()
+                avg_reward_val = rewards.mean().item()
+                avg_len_val = completion_mask.sum(dim=1).float().mean().item()
+                kl_ref_val = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(completion_mask.sum().item(), 1)
+                advantages_mean_val = advantages.mean().item()
+                advantages_std_val = advantages.std().item()
+                current_lr = optimizer.param_groups[0]['lr']
+
+                Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), '
+                       f'Reward: {avg_reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, '
+                       f'Adv Std: {advantages_std_val:.4f}, Adv Mean: {advantages_mean_val:.4f}, '
+                       f'Actor Loss: {policy_loss_val:.4f}, Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
+
+                if wandb and is_main_process():
+                    wandb.log({
+                        "reward": avg_reward_val,
+                        "kl_ref": kl_ref_val,
+                        "advantages_std": advantages_std_val,
+                        "advantages_mean": advantages_mean_val,
+                        "policy_loss": policy_loss_val,
+                        "avg_response_len": avg_len_val,
+                        "learning_rate": current_lr
+                    })
+
+            if step == iters and is_main_process():
+                model.eval()
+                raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+                raw_model = getattr(raw_model, '_orig_mod', raw_model)
+                args.output_dir.mkdir(parents=True, exist_ok=True)
+                raw_model.save_pretrained(args.output_dir, safe_serialization=True)
+                tokenizer.save_pretrained(args.output_dir)
+                model.train()
+
+            if args.rollout_engine == "sglang" and (
+                step % args.policy_sync_interval == 0 or step == iters
+            ):
+                rollout_engine.update_policy(model)
+
+            del prompt_inputs, outputs, completion_ids, per_token_logps, ref_per_token_logps
+            del completions, rewards, grouped_rewards, mean_r, std_r, advantages, completion_mask, completion_pad_mask, prompt_lens, logp_pos
+
+
     # ========== 9. 清理分布进程 ==========
     if dist.is_initialized():
         dist.barrier()

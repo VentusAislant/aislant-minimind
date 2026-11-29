@@ -10,18 +10,18 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 torchrun --nproc_per_node=gpu \
     -m aislant_minimind.simple_train.train_logit_distillation \
     --student_model_path outputs/simple_full_sft \
-    --teacher_model_path outputs/simple_full_sft/distill/simple_lora_exam_seq_distill \
+    --teacher_model_path outputs/simple_seq_distill_exam \
     --data_path data/lora_exam.jsonl \
-    --output_dir outputs/simple_full_sft/distill/simple_lora_exam_logit_distill \
+    --output_dir outputs/simple_logit_distill_exam \
     --use_wandb \
     "$@"
 
 # 单卡
 #python -m aislant_minimind.simple_train.train_logit_distillation_single \
 #    --student_model_path outputs/simple_full_sft \
-#    --teacher_model_path outputs/simple_full_sft/distill/simple_lora_exam_distill \
+#    --teacher_model_path outputs/simple_seq_distill_exam \
 #    --data_path data/lora_exam.jsonl \
-#    --output_dir outputs/simple_full_sft/distill/simple_lora_exam_logit_distill_single \
+#    --output_dir outputs/simple_logit_distill_exam_single \
 #    --use_wandb \
 #    "$@"
 

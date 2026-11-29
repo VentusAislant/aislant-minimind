@@ -13,7 +13,7 @@ torchrun --nproc_per_node=gpu \
     --student_model_path outputs/simple_full_sft \
     --data_path data/lora_exam.jsonl \
     --seq_data_path outputs/seq_distill_data/lora_exam.jsonl \
-    --output_dir outputs/simple_full_sft/distill/simple_lora_exam_seq_distill \
+    --output_dir outputs/simple_seq_distill_exam \
     --max_samples 10000 \
     --response_batch_size 64 \
     --use_wandb \
