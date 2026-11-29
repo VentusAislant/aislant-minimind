@@ -11,8 +11,8 @@ torchrun --standalone --nproc_per_node=gpu \
     -m aislant_minimind.simple_train.train_seq_distill \
     --teacher_model_path model_weights/DeepSeek-R1-Distill-Qwen-1.5B \
     --student_model_path outputs/simple_full_sft \
-    --data_path data/sft_t2t_mini.jsonl \
-    --seq_data_path outputs/seq_distill_data/sft_t2t_mini.jsonl \
+    --data_path data/lora_exam.jsonl \
+    --seq_data_path outputs/seq_distill_data/lora_exam.jsonl \
     --output_dir outputs/simple_full_sft/distill/simple_seq_distill \
     --max_samples 10000 \
     --response_batch_size 64 \
