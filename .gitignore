@@ -1,4 +1,5 @@
 .streamlit
+tmp/
 wandb/
 outputs/
 data/
