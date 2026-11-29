@@ -15,6 +15,7 @@ torchrun --standalone --nproc_per_node=gpu \
     --seq_data_path outputs/seq_distill_data/sft_t2t_mini.jsonl \
     --output_dir outputs/simple_full_sft/distill/simple_seq_distill \
     --max_samples 10000 \
+    --response_batch_size 32 \
     --use_wandb \
     "$@"
 
@@ -26,5 +27,6 @@ torchrun --standalone --nproc_per_node=gpu \
 #    --seq_data_path outputs/seq_distill_data/deepseek_qwen_1_5b.jsonl \
 #    --output_dir outputs/simple_full_sft_single/distill/simple_seq_distill \
 #    --max_samples 10000 \
+#    --response_batch_size 8 \
 #    --use_wandb \
 #    "$@"
