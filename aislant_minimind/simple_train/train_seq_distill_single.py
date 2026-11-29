@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from ..dataset.lm_dataset import SequenceDistillationCollator, SequenceDistillationDataset
+from ..dataset.lm_dataset import SeqDistillCollator, SeqDistillDataset
 from ..model.modeling_minimind_llama import MiniMindLlamaForCausalLM
 from .utils import Logger, resolve_dtype, setup_seed
 
@@ -24,8 +24,13 @@ def parse_args():
     parser.add_argument("--student_model_path", required=True)
     parser.add_argument("--teacher_model_path", required=True)
     parser.add_argument("--data_path", type=Path, required=True, help="待 Teacher 回答的问题 JSONL")
-    parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_sequence_distillation_single"))
-    parser.add_argument("--sequence_data_path", type=Path, default=None)
+    parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_seq_distill_single"))
+    parser.add_argument(
+        "--seq_data_path",
+        type=Path,
+        default=None,
+        help="Teacher 生成的标准 conversations JSONL；默认保存在 output_dir 中",
+    )
     parser.add_argument("--generate_only", action="store_true", help="只生成响应数据，供多卡入口训练")
 
     parser.add_argument("--max_samples", type=int, default=None)
@@ -46,15 +51,15 @@ def parse_args():
     parser.add_argument("--log_interval", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--use_wandb", action="store_true")
-    parser.add_argument("--wandb_project", default="Aislant-MiniMind-Sequence-Distillation")
+    parser.add_argument("--wandb_project", default="Aislant-MiniMind-Seq-Distill")
     return parser.parse_args()
 
 
 def extract_prompts(sample):
-    """一条预训练文本产生一个 Prompt；一条对话的每个 user 轮次产生一个 Prompt。"""
+    """把文本或多轮对话整理成 chat messages；每个 user 轮次产生一个 Prompt。"""
     for key in ("prompt", "question", "text"):
         if isinstance(sample.get(key), str) and sample[key].strip():
-            return [sample[key].strip()]
+            return [[{"role": "user", "content": sample[key].strip()}]]
 
     prompts, conversation = [], []
     for message in sample.get("conversations", []):
@@ -85,6 +90,10 @@ if __name__ == "__main__":
         raise ValueError("temperature 必须大于 0")
     setup_seed(args.seed)
 
+    Logger("#" * 80, level="info")
+    Logger("## 1. Teacher 生成响应数据", level="info")
+    Logger("#" * 80, level="info")
+
     # 1. 设备、精度和路径
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.dtype = resolve_dtype(args.dtype, device)
@@ -93,7 +102,7 @@ if __name__ == "__main__":
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and dtype == torch.float16))
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    response_path = args.sequence_data_path or args.output_dir / "sequence_distillation.jsonl"
+    response_path = args.seq_data_path or args.output_dir / "seq_distill.jsonl"
     response_path.parent.mkdir(parents=True, exist_ok=True)
 
     # 2. 从原始数据提取 Prompt：每个 user 轮次对应一个 Prompt
@@ -109,11 +118,33 @@ if __name__ == "__main__":
     completed = 0
     if response_path.exists():
         with response_path.open("r", encoding="utf-8") as file:
-            completed = sum(1 for line in file if line.strip())
+            for line_number, line in enumerate(file, start=1):
+                if not line.strip():
+                    continue
+                generated_sample = json.loads(line)
+                conversations = generated_sample.get("conversations")
+                if not conversations:
+                    raise ValueError(
+                        f"{response_path} 第 {line_number} 行不是有效的 conversations 格式"
+                    )
+                if conversations[-1].get("role") != "assistant":
+                    raise ValueError(
+                        f"{response_path} 第 {line_number} 行最后一条消息不是 assistant 回复"
+                    )
+                if completed >= len(prompts):
+                    raise ValueError("响应数据行数多于输入 Prompt 数")
+                if conversations[:-1] != prompts[completed]:
+                    raise ValueError(
+                        f"{response_path} 第 {line_number} 行与当前输入数据中的 Prompt 不一致，"
+                        "请更换 seq_data_path 后重新生成"
+                    )
+                completed += 1
     if completed > len(prompts):
         raise ValueError("响应数据行数多于输入问题数")
+    if completed:
+        Logger(f"发现已有 Teacher 响应: {completed}/{len(prompts)}", level="info")
 
-    # 3. Teacher 对所有 Prompt 生成 response，保存统一的 prompt-response 中间文件
+    # 3. Teacher 对所有 Prompt 生成 response，保存为标准 SFT conversations JSONL
     remaining = prompts[completed:]
     if remaining:
         teacher_tokenizer = AutoTokenizer.from_pretrained(args.teacher_model_path)
@@ -137,7 +168,7 @@ if __name__ == "__main__":
                         prompt,
                         tokenize=False,
                         add_generation_prompt=True,
-                    ) if isinstance(prompt, list) else prompt
+                    )
                     for prompt in batch_prompts
                 ]
                 inputs = teacher_tokenizer(
@@ -164,12 +195,11 @@ if __name__ == "__main__":
                 for prompt, response in zip(batch_prompts, responses):
                     reasoning, answer = split_response(response)
                     sample = {
-                        "prompt": prompt,
-                        "response": {
+                        "conversations": prompt + [{
                             "role": "assistant",
                             "reasoning_content": reasoning,
                             "content": answer,
-                        },
+                        }],
                     }
                     output_file.write(json.dumps(sample, ensure_ascii=False) + "\n")
                     output_file.flush()
@@ -180,17 +210,31 @@ if __name__ == "__main__":
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    Logger(f"Teacher 响应数据: {response_path} ({len(prompts)} 个 prompt)", level="info")
+    # 再次读取最终文件，确保每个 Prompt 恰好对应一条 Teacher 响应。
+    with response_path.open("r", encoding="utf-8") as file:
+        generated_count = sum(1 for line in file if line.strip())
+    if generated_count != len(prompts):
+        raise RuntimeError(
+            f"Teacher 响应数量不一致: prompts={len(prompts)}, responses={generated_count}"
+        )
+    Logger(
+        f"Teacher 响应数据已完整: {response_path} ({generated_count}/{len(prompts)})",
+        level="info",
+    )
     if args.generate_only:
         raise SystemExit(0)
+
+    Logger("#" * 80, level="info")
+    Logger("## 2. Student 单卡序列级蒸馏", level="info")
+    Logger("#" * 80, level="info")
 
     # 4. Student 使用中间文件进行监督训练
     tokenizer = AutoTokenizer.from_pretrained(args.student_model_path)
     student = MiniMindLlamaForCausalLM.from_pretrained(args.student_model_path).to(device).train()
-    dataset = SequenceDistillationDataset(response_path, tokenizer, max_length=args.max_seq_len)
+    dataset = SeqDistillDataset(response_path, tokenizer, max_length=args.max_seq_len)
     loader = DataLoader(
         dataset, batch_size=args.batch_size, shuffle=True,
-        collate_fn=SequenceDistillationCollator(tokenizer.pad_token_id), num_workers=args.num_workers,
+        collate_fn=SeqDistillCollator(tokenizer.pad_token_id), num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
     )
     optimizer = optim.AdamW(student.parameters(), lr=args.learning_rate)
@@ -204,7 +248,7 @@ if __name__ == "__main__":
     if args.use_wandb:
         import wandb
 
-        wandb_run = wandb.init(project=args.wandb_project, name="sequence-distillation-single", mode="offline")
+        wandb_run = wandb.init(project=args.wandb_project, name="seq-distill-single", mode="offline")
 
     # 5. 使用 Teacher 响应监督 Student
     optimizer.zero_grad(set_to_none=True)
@@ -237,6 +281,10 @@ if __name__ == "__main__":
                     wandb_run.log(
                         {"loss": log_loss, "learning_rate": optimizer.param_groups[0]["lr"], "epoch": epoch + 1})
     progress.close()
+
+    Logger("#" * 80, level="info")
+    Logger("## 3. 保存蒸馏模型", level="info")
+    Logger("#" * 80, level="info")
 
     # 6. 保存 Student
     student.save_pretrained(args.output_dir, safe_serialization=True)

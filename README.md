@@ -522,16 +522,16 @@ python -m aislant_minimind.inference.cli.eval_llm --weight full_sft
 
 仓库同时提供两类实现：
 
-* `train_sequence_distillation*.py`：黑盒序列级蒸馏。Teacher 先生成固定序列数据，Student 再进行 SFT；Teacher 与 Student 可以使用不同 tokenizer。
+* `train_seq_distill*.py`：黑盒序列级蒸馏。Teacher 先生成固定序列数据，Student 再进行 SFT；Teacher 与 Student 可以使用不同 tokenizer。
 * `train_logit_distillation*.py`：白盒 Logit 蒸馏。Teacher 与 Student 同时前向，以 `CE + KL` 训练；两者必须共享 tokenizer、词表及 token ID 映射。
 
 ```bash
 # Sequence Distillation 单卡
-python -m aislant_minimind.simple_train.train_sequence_distillation_single \
+python -m aislant_minimind.simple_train.train_seq_distill_single \
     --student_model_path outputs/simple_full_sft_single \
     --teacher_model_path model_weights/models/DeepSeek-R1-Distill-Qwen-7B \
     --data_path data/distillation_questions.jsonl \
-    --output_dir outputs/simple_sequence_distillation_single
+    --output_dir outputs/simple_seq_distill_single
 ```
 
 ### 4' LoRA (Low-Rank Adaptation)

@@ -1,6 +1,6 @@
 from .pretrain import *
 from .sft import *
-from .sequence_distillation import *
+from .seq_distill import *
 from .dpo import *
 from .rlaif import *
 from .agent_rl import *
