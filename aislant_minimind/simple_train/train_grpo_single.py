@@ -22,6 +22,7 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm.auto import tqdm
 from transformers import AutoModel
 from ..model.modeling_minimind_llama import MiniMindLlamaConfig as MiniMindConfig, MiniMindLlamaForCausalLM as MiniMindForCausalLM
 from ..dataset.lm_dataset import RLAIFDataset
@@ -87,7 +88,7 @@ if __name__ == "__main__":
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--policy_sync_interval", type=int, default=10, help="SGLang rollout 模型权重同步间隔")
     parser.add_argument('--max_seq_len', default=768, type=int, help="Prompt最大长度")
-    parser.add_argument("--max_gen_len", type=int, default=1024, help="生成的最大长度")
+    parser.add_argument("--max_gen_len", type=int, default=512, help="生成的最大长度")
     parser.add_argument("--data_path", type=str, required=True, help="RLAIF 数据路径")
     parser.add_argument("--num_generations", type=int, default=6, help="每个prompt生成的样本数")
     parser.add_argument("--beta", type=float, default=0.1, help="KL惩罚系数")
@@ -177,6 +178,7 @@ if __name__ == "__main__":
         rollout_engine.update_policy(model)
 
     # ========== 8. 开始训练 ==========
+    progress = tqdm(total=iters * args.epochs, dynamic_ncols=True)
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
@@ -279,10 +281,12 @@ if __name__ == "__main__":
                 advantages_std_val = advantages.std().item()
                 current_lr = optimizer.param_groups[0]['lr']
 
-                Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), '
-                       f'Reward: {avg_reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, '
-                       f'Adv Std: {advantages_std_val:.4f}, Adv Mean: {advantages_mean_val:.4f}, '
-                       f'Actor Loss: {policy_loss_val:.4f}, Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
+                with tqdm.external_write_mode():
+                    Logger(f'Epoch [{epoch + 1}/{args.epochs}] Step [{step}/{iters}] '
+                           f'reward={avg_reward_val:.4f} kl_ref={kl_ref_val:.4f} '
+                           f'adv_std={advantages_std_val:.4f} adv_mean={advantages_mean_val:.4f} '
+                           f'actor_loss={policy_loss_val:.4f} avg_len={avg_len_val:.2f} '
+                           f'lr={current_lr:.8f}', level="train")
 
                 if wandb and is_main_process():
                     wandb.log({
@@ -309,9 +313,13 @@ if __name__ == "__main__":
             ):
                 rollout_engine.update_policy(model)
 
+            progress.update(1)
+
             del prompt_inputs, outputs, completion_ids, per_token_logps, ref_per_token_logps
             del completions, rewards, grouped_rewards, mean_r, std_r, advantages, completion_mask, completion_pad_mask, prompt_lens, logp_pos
 
+
+    progress.close()
 
     # ========== 9. 清理分布进程 ==========
     if dist.is_initialized():

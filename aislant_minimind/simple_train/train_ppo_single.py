@@ -21,6 +21,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.nn.utils import clip_grad_norm_
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 from ..model.modeling_minimind_llama import MiniMindLlamaConfig as MiniMindConfig, MiniMindLlamaForCausalLM as MiniMindForCausalLM
 from ..dataset.lm_dataset import RLAIFDataset
@@ -198,6 +199,7 @@ if __name__ == "__main__":
         rollout_engine.update_policy(actor_model)
 
     # ========== 8. 开始训练 ==========
+    progress = tqdm(total=iters * args.epochs, dynamic_ncols=True)
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
@@ -411,10 +413,12 @@ if __name__ == "__main__":
                         "critic_lr": critic_lr,
                     })
 
-                Logger(f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), "
-                       f"Reward: {reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, Approx KL: {approx_kl_val:.4f}, "
-                       f"ClipFrac: {clipfrac_val:.4f}, Critic Loss: {critic_loss_val:.4f}, "
-                       f"Avg Response Len: {avg_len_val:.2f}, Actor LR: {actor_lr:.8f}, Critic LR: {critic_lr:.8f}")
+                with tqdm.external_write_mode():
+                    Logger(f"Epoch [{epoch + 1}/{args.epochs}] Step [{step}/{iters}] "
+                           f"reward={reward_val:.4f} kl_ref={kl_ref_val:.4f} "
+                           f"approx_kl={approx_kl_val:.4f} clip_frac={clipfrac_val:.4f} "
+                           f"critic_loss={critic_loss_val:.4f} avg_len={avg_len_val:.2f} "
+                           f"actor_lr={actor_lr:.8f} critic_lr={critic_lr:.8f}", level="train")
 
             if step == iters and is_main_process():
                 actor_model.eval()
@@ -427,10 +431,14 @@ if __name__ == "__main__":
                 torch.save(raw_critic.state_dict(), args.output_dir / "critic_model.pt")
                 actor_model.train()
 
+            progress.update(1)
+
             del enc, gen_out, completion_ids, responses_text, rewards, full_mask, values_seq, advantages
             del labels, resp_labels, resp_idx, resp_pad_mask, valid_resp, eos_mask, has_eos, eos_pos, resp_lengths, resp_policy_mask, resp_value_mask, old_resp_logp, ref_resp_logp
             del kl, kl_ref, policy_loss, value_loss, loss, token_rewards, returns, old_resp_values, prompt_lens, logp_pos
 
+
+    progress.close()
 
     # ========== 9. 清理分布进程 ==========
     if dist.is_initialized():
