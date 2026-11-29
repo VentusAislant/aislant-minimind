@@ -5,6 +5,7 @@ streamlit run aislant_minimind/inference/web/web_demo.py
 """
 
 import gc
+import json
 import sys
 from html import escape
 from pathlib import Path
@@ -20,6 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from aislant_minimind.model.modeling_minimind_llama import MiniMindLlamaForCausalLM
+from aislant_minimind.model.lora import LoRAConfig, load_adapter
 
 
 CUSTOM_MODEL_PATH = "自定义路径…"
@@ -28,7 +30,7 @@ CHAT_MODE = "Chat（SFT）"
 
 
 def discover_models():
-    """自动发现项目内保存为 Hugging Face 格式的模型目录。"""
+    """自动发现完整模型目录和项目自定义 LoRA adapter 目录。"""
     model_paths = []
     for model_root in (PROJECT_ROOT / "outputs", PROJECT_ROOT / "model_weights" / "models"):
         if not model_root.exists():
@@ -45,7 +47,31 @@ def discover_models():
             )
             if has_weights and has_tokenizer:
                 model_paths.append(str(model_dir.relative_to(PROJECT_ROOT)))
+
+        for config_path in model_root.rglob("adapter_config.json"):
+            adapter_dir = config_path.parent
+            has_adapter = (adapter_dir / "adapter_model.pt").is_file()
+            has_tokenizer = (
+                (adapter_dir / "tokenizer.json").is_file()
+                or (adapter_dir / "tokenizer.model").is_file()
+            )
+            if has_adapter and has_tokenizer:
+                model_paths.append(str(adapter_dir.relative_to(PROJECT_ROOT)))
     return sorted(set(model_paths))
+
+
+def resolve_model_path(model_path: str | Path) -> Path:
+    """将界面中的项目相对路径转换成可直接加载的路径。"""
+    model_path = Path(model_path)
+    return model_path if model_path.is_absolute() else PROJECT_ROOT / model_path
+
+
+def is_lora_adapter(model_path: str | Path) -> bool:
+    model_path = resolve_model_path(model_path)
+    return (
+        (model_path / "adapter_config.json").is_file()
+        and (model_path / "adapter_model.pt").is_file()
+    )
 
 
 st.set_page_config(
@@ -210,12 +236,24 @@ st.markdown(
 
 @st.cache_resource(show_spinner="正在加载模型…")
 def load_model(model_path: str):
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = MiniMindLlamaForCausalLM.from_pretrained(model_path)
+    model_path = resolve_model_path(model_path)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if is_lora_adapter(model_path):
+        adapter_config = LoRAConfig.load(model_path / "adapter_config.json")
+        base_model_path = resolve_model_path(adapter_config.base_model_path)
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        model = MiniMindLlamaForCausalLM.from_pretrained(base_model_path)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        model = MiniMindLlamaForCausalLM.from_pretrained(model_path)
+
     if device.type == "cuda":
         model = model.half()
-    return model.eval().to(device), tokenizer, device
+    model = model.to(device)
+    if is_lora_adapter(model_path):
+        model = load_adapter(model, model_path)
+    return model.eval(), tokenizer, device
 
 
 def split_response(text: str):
@@ -269,10 +307,8 @@ with st.sidebar:
         else:
             model_path = selected_model
         # Pretrain 模型做文本补全；后续 SFT、DPO、RL 等模型都使用 Chat 模板。
-        inference_mode = (
-            COMPLETION_MODE
-            if "pretrain" in str(model_path).lower()
-            else CHAT_MODE
+        inference_mode = CHAT_MODE if is_lora_adapter(model_path) else (
+            COMPLETION_MODE if "pretrain" in str(model_path).lower() else CHAT_MODE
         )
         st.caption(f"推理模式：{inference_mode}")
         max_new_tokens = st.slider("最大生成长度", 64, 4096, 512, step=64)

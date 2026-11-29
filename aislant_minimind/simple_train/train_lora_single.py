@@ -1,7 +1,6 @@
 """MiniMind 单卡 LoRA SFT。"""
 
 import argparse
-import json
 import math
 from contextlib import nullcontext
 from pathlib import Path
@@ -14,8 +13,7 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
 from ..dataset.lm_dataset import SFTCollator, SFTDataset
-from ..model.lora import add_lora_into_model_by_name, get_target_modules
-from ..model.lora import lora_state_dict, mark_only_lora_as_trainable
+from ..model.lora import LoRAConfig, freeze_except_lora, inject_lora, save_adapter
 from ..model.modeling_minimind_llama import MiniMindLlamaForCausalLM
 from .utils import Logger, resolve_dtype, setup_seed
 
@@ -24,7 +22,12 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Aislant MiniMind 单卡 LoRA SFT")
     parser.add_argument("--model_path", type=str, required=True, help="基础模型所在的 Hugging Face 目录")
     parser.add_argument("--data_path", type=str, required=True)
-    parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_lora_single"))
+    parser.add_argument(
+        "--output_dir",
+        type=Path,
+        default=None,
+        help="LoRA 输出目录，默认保存到 <model_path>/adapters/default",
+    )
 
     parser.add_argument("--max_seq_len", type=int, default=768)
     parser.add_argument("--epochs", type=int, default=2)
@@ -37,7 +40,7 @@ def parse_args():
     parser.add_argument("--log_interval", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
 
-    parser.add_argument("--lora_rank", type=int, default=16)
+    parser.add_argument("--lora_rank", type=int, default=64)
     parser.add_argument("--lora_alpha", type=float, default=None, help="默认等于 rank，此时 scaling=1")
     parser.add_argument("--lora_dropout", type=float, default=0.0)
     parser.add_argument("--lora_bias", choices=["none", "all", "lora_only"], default="none")
@@ -59,9 +62,11 @@ if __name__ == "__main__":
     python -m aislant_minimind.simple_train.train_lora_single \
         --model_path outputs/simple_full_sft_single \
         --data_path data/lora_medical.jsonl \
-        --output_dir outputs/simple_lora_single
+        --output_dir outputs/simple_full_sft_single/adapters/simple_lora_medical
     """
     args = parse_args()
+    if args.output_dir is None:
+        args.output_dir = Path(args.model_path) / "adapters" / "default"
     setup_seed(args.seed)
 
     # 1. 设备与混合精度
@@ -75,22 +80,16 @@ if __name__ == "__main__":
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     model = MiniMindLlamaForCausalLM.from_pretrained(args.model_path).to(device)
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_rank
-    lora_module_names = get_target_modules(model, args.target_modules)
-    if not lora_module_names:
-        raise ValueError(f"没有找到目标层：{args.target_modules}")
-
-    lora_config = {
-        "r": args.lora_rank,
-        "lora_alpha": lora_alpha,
-        "lora_dropout": args.lora_dropout,
-        "merge_weights": True,
-    }
-    add_lora_into_model_by_name(
-        model,
-        names=lora_module_names,
-        lora_cfg=lora_config,
+    lora_config = LoRAConfig(
+        base_model_path=args.model_path,
+        r=args.lora_rank,
+        alpha=lora_alpha,
+        dropout=args.lora_dropout,
+        bias=args.lora_bias,
+        target_modules=tuple(args.target_modules),
     )
-    mark_only_lora_as_trainable(model, bias=args.lora_bias)
+    lora_module_names = inject_lora(model, lora_config)
+    freeze_except_lora(model, lora_config)
     model.train()
 
     lora_params = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -183,26 +182,9 @@ if __name__ == "__main__":
     progress.close()
 
     # 5. 只保存 LoRA adapter、配置和 tokenizer
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    adapter_state = {
-        key: value.detach().cpu()
-        for key, value in lora_state_dict(model, bias=args.lora_bias).items()
-    }
-    torch.save(adapter_state, args.output_dir / "adapter_model.pt")
+    save_adapter(model, lora_config, args.output_dir)
     model.config.save_pretrained(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
-    adapter_config = {
-        "base_model_path": args.model_path,
-        "rank": args.lora_rank,
-        "alpha": lora_alpha,
-        "dropout": args.lora_dropout,
-        "bias": args.lora_bias,
-        "target_modules": args.target_modules,
-    }
-    (args.output_dir / "adapter_config.json").write_text(
-        json.dumps(adapter_config, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
     Logger(f"LoRA adapter 已保存到 {args.output_dir}", level="save")
     if wandb_run:
         wandb_run.finish()

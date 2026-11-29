@@ -1,11 +1,12 @@
 """将 Aislant MiniMind LoRA adapter 转换为 Hugging Face PEFT 格式。"""
 
 import argparse
-import json
 from pathlib import Path
 
 import torch
 from transformers import AutoModelForCausalLM
+
+from .utils import LoRAConfig
 
 
 def _find_peft_key(
@@ -54,8 +55,8 @@ def convert_to_peft(
     if not weight_path.is_file():
         raise FileNotFoundError(f"没有找到 LoRA 权重文件：{weight_path}")
 
-    adapter_config = json.loads(config_path.read_text(encoding="utf-8"))
-    base_model_path = base_model_path or adapter_config.get("base_model_path")
+    adapter_config = LoRAConfig.load(config_path)
+    base_model_path = base_model_path or adapter_config.base_model_path
     if base_model_path is None:
         raise ValueError("没有指定基础模型路径，且 adapter_config.json 中不存在 base_model_path")
 
@@ -64,11 +65,11 @@ def convert_to_peft(
     peft_config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         inference_mode=True,
-        r=adapter_config["rank"],
-        lora_alpha=adapter_config["alpha"],
-        lora_dropout=adapter_config.get("dropout", 0.0),
-        bias=adapter_config.get("bias", "none"),
-        target_modules=adapter_config["target_modules"],
+        r=adapter_config.r,
+        lora_alpha=adapter_config.alpha,
+        lora_dropout=adapter_config.dropout,
+        bias=adapter_config.bias,
+        target_modules=list(adapter_config.target_modules),
     )
     peft_model = get_peft_model(base_model, peft_config)
     peft_state = peft_model.state_dict()

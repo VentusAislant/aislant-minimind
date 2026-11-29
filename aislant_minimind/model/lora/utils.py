@@ -1,6 +1,26 @@
 # SPDX-License-Identifier: MIT
 # Adapted from Microsoft LoRA. Copyright (c) Microsoft Corporation.
+"""
+LoRA 的注入、训练状态、保存、加载与权重合并工具。
+
+训练流程：
+    config = LoRAConfig(
+        base_model_path="outputs/simple_full_sft",
+        r=8,
+        alpha=16,
+        target_modules=("q_proj", "v_proj"),
+    )
+    inject_lora(model, config)           # 1. 将目标层替换为 LoRA 层
+    freeze_except_lora(model, config)    # 2. 冻结基础模型，只训练 LoRA
+    ...                                  # 3. 执行正常训练循环
+    save_adapter(model, config, "out/") # 4. 只保存 adapter
+
+推理流程：
+    load_adapter(base_model, "out/")    # 注入、加载并合并 LoRA 权重
+"""
+
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict
 
@@ -11,263 +31,242 @@ from tqdm.auto import tqdm
 from .layers import Embedding, Linear, LoRALayer
 
 __all__ = [
-    'mark_only_lora_as_trainable', 'lora_state_dict',
-    'add_lora_into_model_by_name', 'load_lora_adapter',
-    'merge_lora_weights', 'unmerge_lora_weights',
-    'get_all_linear_names', 'get_target_modules'
+    "LoRAConfig",
+    "inject_lora",
+    "freeze_except_lora",
+    "save_adapter",
+    "load_adapter",
 ]
 
-
-def mark_only_lora_as_trainable(model: nn.Module, bias: str = 'none') -> None:
-    for n, p in model.named_parameters():
-        if 'lora_' not in n:
-            p.requires_grad = False
-    if bias == 'none':
-        return
-    elif bias == 'all':
-        for n, p in model.named_parameters():
-            if 'bias' in n:
-                p.requires_grad = True
-    elif bias == 'lora_only':
-        for m in model.modules():
-            if isinstance(m, LoRALayer) and \
-                hasattr(m, 'bias') and \
-                m.bias is not None:
-                    m.bias.requires_grad = True
-    else:
-        raise NotImplementedError
-
-
-def lora_state_dict(model: nn.Module, bias: str = 'none') -> Dict[str, torch.Tensor]:
-    my_state_dict = model.state_dict()
-    if bias == 'none':
-        return {k: my_state_dict[k] for k in my_state_dict if 'lora_' in k}
-    elif bias == 'all':
-        return {k: my_state_dict[k] for k in my_state_dict if 'lora_' in k or 'bias' in k}
-    elif bias == 'lora_only':
-        to_return = {}
-        for k in my_state_dict:
-            if 'lora_' in k:
-                to_return[k] = my_state_dict[k]
-                bias_name = k.split('lora_')[0]+'bias'
-                if bias_name in my_state_dict:
-                    to_return[bias_name] = my_state_dict[bias_name]
-        return to_return
-    else:
-        raise NotImplementedError
+CONFIG_FILE = "adapter_config.json"
+WEIGHT_FILE = "adapter_model.pt"
 
 
 # =============================================================================
-# LoRA 模块替换工具
-# 参考实现：https://github.com/VentusAislant/MSLoRA_CR/blob/main/llava/mslora_utils/lora_utils.py
+# 1. 配置：训练与加载共用同一份，保存为 adapter_config.json
 # =============================================================================
 
+@dataclass
+class LoRAConfig:
+    """训练和加载共用的 LoRA 配置。"""
 
-def get_LinearWithLora(
-    module: nn.Linear,
-    lora_cfg: dict,
-    fan_in_fan_out=False
-) -> Linear:
-    """
-    辅助函数, 用于将一个线性层替换为权重相同的带 LoRA 的线性层
-    """
-    out_module = Linear(
-        **lora_cfg,
-        in_features=module.in_features,
-        out_features=module.out_features,
-        fan_in_fan_out=fan_in_fan_out,
-        bias=module.bias is not None,
-    ).to(device=module.weight.device, dtype=module.weight.dtype)
-    out_module.load_state_dict(module.state_dict(), strict=False)
-    return out_module
+    base_model_path: str | None = None                     # adapter 对应的基础模型
+    r: int = 8                                             # 低秩矩阵的秩
+    alpha: float = 16.0                                    # 缩放系数，实际 scaling=alpha/r
+    dropout: float = 0.0                                   # LoRA 分支的 dropout
+    target_modules: tuple[str, ...] = ("q_proj", "v_proj") # 按模块末级名称匹配
+    exclude_keywords: tuple[str, ...] = ()                 # 路径含这些关键词时跳过
+    include_embedding: bool = False                        # 是否允许注入 Embedding
+    bias: str = "none"                                    # none / all / lora_only
+    target_names: list[str] | None = None                  # 注入后记录完整模块路径
 
+    def __post_init__(self):
+        if self.r <= 0:
+            raise ValueError("LoRA rank 必须大于 0")
+        if self.bias not in {"none", "all", "lora_only"}:
+            raise ValueError(f"不支持的 LoRA bias：{self.bias}")
+        self.target_modules = tuple(self.target_modules)
+        self.exclude_keywords = tuple(self.exclude_keywords)
 
-def get_EmbeddingWithLora(module: nn.Embedding, lora_cfg: dict) -> Embedding:
-    """
-    辅助函数, 用于将一个 Embedding 替换为权重相同的带 LoRA 的 Embedding
-    """
+    def layer_kwargs(self) -> dict:
+        return {
+            "r": self.r,
+            "lora_alpha": self.alpha,
+            "lora_dropout": self.dropout,
+            "merge_weights": True,
+        }
 
-    # Embedding LoRA 不使用 dropout；避免通过 **kwargs 继续传给 nn.Embedding。
-    embedding_cfg = {
-        key: value for key, value in lora_cfg.items()
-        if key in {"r", "lora_alpha", "merge_weights"}
-    }
-    out_module = Embedding(
-        num_embeddings=module.num_embeddings,
-        embedding_dim=module.embedding_dim,
-        **embedding_cfg
-    ).to(device=module.weight.device, dtype=module.weight.dtype)
-    out_module.load_state_dict(module.state_dict(), strict=False)
-    return out_module
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(
+            json.dumps(asdict(self), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
+    @classmethod
+    def load(cls, path: str | Path) -> "LoRAConfig":
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"没有找到 LoRA 配置文件：{path}")
+        data = json.loads(path.read_text(encoding="utf-8"))
 
-def set_module_by_name(
-    model: nn.Module,
-    name: str,
-    target_module: nn.Module
-):
-    """
-    根据模块的完整名称，在模型中找到原来的子模块，将他替换为 target_module
-    """
-    split_names = name.split('.')
+        # 兼容项目之前保存的 rank/alpha 配置。
+        if "r" not in data and "rank" in data:
+            data["r"] = data.pop("rank")
+        if "alpha" not in data and "lora_alpha" in data:
+            data["alpha"] = data.pop("lora_alpha")
 
-    if len(split_names) == 1:
-        if split_names[0].isdigit():
-            model[int(split_names[0])] = target_module
-        else:
-            setattr(model, split_names[0], target_module)
-        return
-
-    if split_names[0].isdigit():
-        cur_module = model[int(split_names[0])]
-    else:
-        cur_module = getattr(model, split_names[0])
-
-    for name in split_names[1:-1]:
-        if name.isdigit():
-            cur_module = cur_module[int(name)]
-        else:
-            cur_module = getattr(cur_module, name)
-
-    last_name = split_names[-1]
-    if last_name.isdigit():
-        cur_module[int(last_name)] = target_module
-    else:
-        setattr(cur_module, last_name, target_module)
+        known_fields = cls.__dataclass_fields__
+        data = {key: value for key, value in data.items() if key in known_fields}
+        return cls(**data)
 
 
-def add_lora_into_model_by_name(
-        model: nn.Module,
-        names: list[str],
-        lora_cfg: dict,
-        fan_in_fan_out: bool = False
-):
-    """
-    主函数: 负责根据选定的模块名字，进行 lora 的插入
-    """
-    with tqdm(total=len(names), desc='Adding LoRA modules: ') as pbar:
-        for name, module in model.named_modules():
-            if name in names:
-                if isinstance(module, nn.Linear):
-                    set_module_by_name(model, name, get_LinearWithLora(module, lora_cfg, fan_in_fan_out))
-                elif isinstance(module, nn.Embedding):
-                    set_module_by_name(model, name, get_EmbeddingWithLora(module, lora_cfg))
-                pbar.update(1)
+# =============================================================================
+# 2. 注入：查找目标层，并替换为权重相同的 LoRA 层
+# =============================================================================
 
-
-@torch.no_grad()
-def merge_lora_weights(
-        model: nn.Module,
-        names: list[str] | None = None,
-):
-    """合并指定 LoRA 模块；未传 names 时合并模型中的全部 LoRA 模块。"""
-    target_names = set(names) if names is not None else None
-    for name, module in model.named_modules():
-        if isinstance(module, LoRALayer) and (target_names is None or name in target_names):
-            module.merge()
-
-
-@torch.no_grad()
-def unmerge_lora_weights(
-        model: nn.Module,
-        names: list[str] | None = None,
-):
-    """拆分指定 LoRA 模块；未传 names 时拆分模型中的全部 LoRA 模块。"""
-    target_names = set(names) if names is not None else None
-    for name, module in model.named_modules():
-        if isinstance(module, LoRALayer) and (target_names is None or name in target_names):
-            module.unmerge()
-
-
-def get_all_linear_names(
-    model: nn.Module,
-    exclude_keywords: tuple[str, ...] = (),
-    include_embedding: bool = False,
-) -> list[str]:
-    names = []
-
-    for name, module in model.named_modules():
-        if any(keyword in name for keyword in exclude_keywords):
-            continue
-
-        if isinstance(module, nn.Linear):
-            names.append(name)
-        elif include_embedding and isinstance(module, nn.Embedding):
-            names.append(name)
-
-    return names
-
-
-def get_target_modules(
-    model: nn.Module,
-    target_modules: list[str] | tuple[str, ...],
-    exclude_keywords: tuple[str, ...] = (),
-    include_embedding: bool = False,
-) -> list[str]:
-    """
-    根据模块的末级名称筛选 LoRA 目标层，并返回它们在模型中的完整路径。
-
-    例如 target_modules=["q_proj", "v_proj"]，会匹配所有层中的
-    self_attn.q_proj 和 self_attn.v_proj。
-    """
-    target_modules = set(target_modules)
+def _find_target_names(model: nn.Module, config: LoRAConfig) -> list[str]:
+    """按末级模块名筛选目标层，返回模型中的完整路径。"""
+    # include_embedding=False 时只处理 Linear，这是 Transformer LoRA 的常见用法。
+    module_types = (nn.Linear, nn.Embedding) if config.include_embedding else (nn.Linear,)
     return [
         name
-        for name in get_all_linear_names(
-            model,
-            exclude_keywords=exclude_keywords,
-            include_embedding=include_embedding,
-        )
-        if name.rsplit(".", 1)[-1] in target_modules
+        for name, module in model.named_modules()
+        if isinstance(module, module_types)
+        and not isinstance(module, LoRALayer)
+        and name.rsplit(".", 1)[-1] in config.target_modules
+        and not any(keyword in name for keyword in config.exclude_keywords)
     ]
 
 
-def load_lora_adapter(
-    model: nn.Module,
-    adapter_path: str | Path,
-    map_location: str | torch.device = "cpu",
-) -> nn.Module:
-    """向已经加载的基础模型中注入并加载 LoRA adapter。"""
-    adapter_path = Path(adapter_path)
-    config_path = adapter_path / "adapter_config.json"
-    weight_path = adapter_path / "adapter_model.pt"
+def _build_lora_layer(module: nn.Module, config: LoRAConfig) -> nn.Module:
+    """创建与原模块权重及设备一致的 LoRA 模块。"""
+    kwargs = config.layer_kwargs()
+    if isinstance(module, nn.Linear):
+        new_module = Linear(
+            module.in_features, module.out_features,
+            bias=module.bias is not None, **kwargs,
+        )
+    elif isinstance(module, nn.Embedding):
+        kwargs.pop("lora_dropout")
+        new_module = Embedding(
+            module.num_embeddings, module.embedding_dim,
+            padding_idx=module.padding_idx,
+            max_norm=module.max_norm,
+            norm_type=module.norm_type,
+            scale_grad_by_freq=module.scale_grad_by_freq,
+            sparse=module.sparse,
+            **kwargs,
+        )
+    else:
+        raise TypeError(f"不支持的 LoRA 目标模块：{type(module)}")
 
-    if not config_path.is_file():
-        raise FileNotFoundError(f"没有找到 LoRA 配置文件：{config_path}")
+    # 新模块必须和原模块位于相同设备并使用相同精度，再复制基础权重。
+    new_module = new_module.to(device=module.weight.device, dtype=module.weight.dtype)
+    new_module.load_state_dict(module.state_dict(), strict=False)
+    return new_module
+
+
+def _replace_module(model: nn.Module, name: str, module: nn.Module) -> None:
+    """根据完整路径找到目标层的父模块，并替换最后一级子模块。"""
+    parent_name, _, child_name = name.rpartition(".")
+    parent = model.get_submodule(parent_name) if parent_name else model
+    if child_name.isdigit():
+        parent[int(child_name)] = module
+    else:
+        setattr(parent, child_name, module)
+
+
+def inject_lora(model: nn.Module, config: LoRAConfig) -> list[str]:
+    """将目标模块替换为 LoRA 模块，并记录实际注入的完整路径。"""
+    # 加载 adapter 时优先使用保存的完整路径；首次训练时再按末级名称搜索。
+    target_names = config.target_names or _find_target_names(model, config)
+    if not target_names:
+        raise ValueError(f"没有找到 LoRA 目标层：{config.target_modules}")
+
+    for name in tqdm(target_names, desc="Adding LoRA", dynamic_ncols=True):
+        old_module = model.get_submodule(name)
+        if isinstance(old_module, LoRALayer):
+            continue
+        _replace_module(model, name, _build_lora_layer(old_module, config))
+
+    config.target_names = list(target_names)
+    return config.target_names
+
+
+# =============================================================================
+# 3. 训练状态：冻结基础参数，并提取需要保存的 adapter 权重
+# =============================================================================
+
+def freeze_except_lora(model: nn.Module, config: LoRAConfig) -> None:
+    """只训练 LoRA 参数以及配置指定的 bias。"""
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad = "lora_" in name or (
+            config.bias == "all" and "bias" in name
+        )
+
+    if config.bias == "lora_only":
+        for module in model.modules():
+            if isinstance(module, LoRALayer) and getattr(module, "bias", None) is not None:
+                module.bias.requires_grad = True
+
+
+def _lora_state_dict(model: nn.Module, bias: str = "none") -> Dict[str, torch.Tensor]:
+    """提取 LoRA 参数以及配置指定的 bias。"""
+    state = model.state_dict()
+    if bias == "none":
+        return {name: value for name, value in state.items() if "lora_" in name}
+    if bias == "all":
+        return {name: value for name, value in state.items() if "lora_" in name or "bias" in name}
+    if bias == "lora_only":
+        result = {}
+        for name, value in state.items():
+            if "lora_" not in name:
+                continue
+            result[name] = value
+            bias_name = name.split("lora_", 1)[0] + "bias"
+            if bias_name in state:
+                result[bias_name] = state[bias_name]
+        return result
+    raise ValueError(f"不支持的 LoRA bias：{bias}")
+
+
+# =============================================================================
+# 4. Merge / Unmerge：在独立 LoRA 分支和完整权重之间切换
+# =============================================================================
+
+@torch.no_grad()
+def _apply_to_lora(model: nn.Module, names: list[str] | None, method: str) -> None:
+    targets = set(names) if names is not None else None
+    for name, module in model.named_modules():
+        if isinstance(module, LoRALayer) and (targets is None or name in targets):
+            getattr(module, method)()
+
+
+# =============================================================================
+# 5. Adapter 保存与加载
+# =============================================================================
+
+def save_adapter(model: nn.Module, config: LoRAConfig, path: str | Path) -> Path:
+    """将配置和可移植的 CPU adapter 权重保存到目录。"""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    config.save(path / CONFIG_FILE)
+    # adapter 通常很小，统一转到 CPU 后保存，避免文件携带原 GPU 设备信息。
+    state = {
+        name: value.detach().cpu()
+        for name, value in _lora_state_dict(model, config.bias).items()
+    }
+    torch.save(state, path / WEIGHT_FILE)
+    return path
+
+
+def load_adapter(
+    model: nn.Module,
+    path: str | Path,
+    map_location: str | torch.device = "cpu",
+    merge: bool = True,
+) -> nn.Module:
+    """向基础模型注入并加载 adapter；默认合并 LoRA 权重用于推理。"""
+    path = Path(path)
+    weight_path = path / WEIGHT_FILE
     if not weight_path.is_file():
         raise FileNotFoundError(f"没有找到 LoRA 权重文件：{weight_path}")
 
-    adapter_config = json.loads(config_path.read_text(encoding="utf-8"))
-    target_names = get_target_modules(
-        model,
-        adapter_config["target_modules"],
-    )
-    if not target_names:
-        raise ValueError(
-            f"基础模型中没有找到 LoRA 目标层：{adapter_config['target_modules']}"
-        )
+    config = LoRAConfig.load(path / CONFIG_FILE)
+    # 必须先恢复 LoRA 模块结构，state_dict 中的 lora_A/lora_B 才有加载目标。
+    inject_lora(model, config)
+    adapter_state = torch.load(weight_path, map_location=map_location, weights_only=True)
+    load_result = model.load_state_dict(adapter_state, strict=False)
+    invalid_keys = [
+        name for name in load_result.missing_keys if "lora_" in name
+    ] + list(load_result.unexpected_keys)
+    if invalid_keys:
+        raise ValueError(f"LoRA 权重与模型不匹配：{invalid_keys}")
 
-    lora_config = {
-        "r": adapter_config["rank"],
-        "lora_alpha": adapter_config["alpha"],
-        "lora_dropout": adapter_config.get("dropout", 0.0),
-        "merge_weights": True,
-    }
-    add_lora_into_model_by_name(
-        model,
-        names=target_names,
-        lora_cfg=lora_config,
-    )
-
-    adapter_state = torch.load(
-        weight_path,
-        map_location=map_location,
-        weights_only=True,
-    )
-    _, unexpected_keys = model.load_state_dict(adapter_state, strict=False)
-    if unexpected_keys:
-        raise ValueError(f"存在无法加载的 LoRA 参数：{unexpected_keys}")
-
-    # eval() 会触发 LoRA 层的 merge()，推理时不再单独计算低秩分支。
+    # eval() 会使当前 LoRA 层进入推理状态；随后显式保证 merge 参数得到遵守。
     model.eval()
+    if merge:
+        _apply_to_lora(model, config.target_names, "merge")
+    else:
+        _apply_to_lora(model, config.target_names, "unmerge")
     return model

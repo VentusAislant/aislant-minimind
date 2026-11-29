@@ -1,0 +1,246 @@
+"""MiniMind 单卡 Sequence Distillation（黑盒蒸馏）。"""
+
+import argparse
+import gc
+import json
+import math
+from contextlib import nullcontext
+from pathlib import Path
+
+import datasets  # noqa: F401
+import torch
+from torch import optim
+from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ..dataset.lm_dataset import SequenceDistillationCollator, SequenceDistillationDataset
+from ..model.modeling_minimind_llama import MiniMindLlamaForCausalLM
+from .utils import Logger, resolve_dtype, setup_seed
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Aislant MiniMind 单卡 Sequence Distillation")
+    parser.add_argument("--student_model_path", required=True)
+    parser.add_argument("--teacher_model_path", required=True)
+    parser.add_argument("--data_path", type=Path, required=True, help="待 Teacher 回答的问题 JSONL")
+    parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_sequence_distillation_single"))
+    parser.add_argument("--sequence_data_path", type=Path, default=None)
+    parser.add_argument("--generate_only", action="store_true", help="只生成响应数据，供多卡入口训练")
+
+    parser.add_argument("--max_samples", type=int, default=None)
+    parser.add_argument("--response_batch_size", type=int, default=1)
+    parser.add_argument("--max_prompt_length", type=int, default=2048)
+    parser.add_argument("--max_new_tokens", type=int, default=2048)
+    parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--top_p", type=float, default=0.95)
+
+    parser.add_argument("--max_seq_len", type=int, default=768)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--learning_rate", type=float, default=1e-5)
+    parser.add_argument("--accumulation_steps", type=int, default=1)
+    parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
+    parser.add_argument("--num_workers", type=int, default=8)
+    parser.add_argument("--log_interval", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--use_wandb", action="store_true")
+    parser.add_argument("--wandb_project", default="Aislant-MiniMind-Sequence-Distillation")
+    return parser.parse_args()
+
+
+def extract_prompts(sample):
+    """一条预训练文本产生一个 Prompt；一条对话的每个 user 轮次产生一个 Prompt。"""
+    for key in ("prompt", "question", "text"):
+        if isinstance(sample.get(key), str) and sample[key].strip():
+            return [sample[key].strip()]
+
+    prompts, conversation = [], []
+    for message in sample.get("conversations", []):
+        if not message.get("role") or not message.get("content"):
+            continue
+        conversation.append({
+            "role": message["role"],
+            "content": message["content"],
+        })
+        if message["role"] == "user":
+            prompts.append(conversation.copy())
+    if not prompts:
+        raise ValueError("没有找到 prompt、question、text 或 user conversation")
+    return prompts
+
+
+def split_response(text):
+    text = text.strip()
+    if "</think>" not in text:
+        return "", text
+    reasoning, answer = text.split("</think>", 1)
+    return reasoning.removeprefix("<think>").strip(), answer.strip()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    if args.temperature <= 0:
+        raise ValueError("temperature 必须大于 0")
+    setup_seed(args.seed)
+
+    # 1. 设备、精度和路径
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.dtype = resolve_dtype(args.dtype, device)
+    dtype = getattr(torch, args.dtype)
+    autocast_ctx = nullcontext() if device.type == "cpu" else torch.amp.autocast("cuda", dtype=dtype)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and dtype == torch.float16))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    response_path = args.sequence_data_path or args.output_dir / "sequence_distillation.jsonl"
+    response_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 2. 从原始数据提取 Prompt：每个 user 轮次对应一个 Prompt
+    source_samples = datasets.load_dataset("json", data_files=str(args.data_path), split="train")
+    prompts = []
+    for sample in source_samples:
+        prompts.extend(extract_prompts(sample))
+        if args.max_samples is not None and len(prompts) >= args.max_samples:
+            prompts = prompts[:args.max_samples]
+            break
+    if not prompts:
+        raise ValueError(f"没有从 {args.data_path} 读取到问题")
+    completed = 0
+    if response_path.exists():
+        with response_path.open("r", encoding="utf-8") as file:
+            completed = sum(1 for line in file if line.strip())
+    if completed > len(prompts):
+        raise ValueError("响应数据行数多于输入问题数")
+
+    # 3. Teacher 对所有 Prompt 生成 response，保存统一的 prompt-response 中间文件
+    remaining = prompts[completed:]
+    if remaining:
+        teacher_tokenizer = AutoTokenizer.from_pretrained(args.teacher_model_path)
+        teacher_tokenizer.padding_side = "left"
+        if teacher_tokenizer.pad_token_id is None:
+            teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
+        teacher = AutoModelForCausalLM.from_pretrained(
+            args.teacher_model_path,
+            torch_dtype=dtype,
+            device_map="auto" if device.type == "cuda" else None,
+        ).eval()
+        if device.type == "cpu":
+            teacher = teacher.to(device)
+
+        progress = tqdm(total=len(remaining), desc="Teacher responses", dynamic_ncols=True)
+        with response_path.open("a", encoding="utf-8") as output_file:
+            for start in range(0, len(remaining), args.response_batch_size):
+                batch_prompts = remaining[start:start + args.response_batch_size]
+                texts = [
+                    teacher_tokenizer.apply_chat_template(
+                        prompt,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    ) if isinstance(prompt, list) else prompt
+                    for prompt in batch_prompts
+                ]
+                inputs = teacher_tokenizer(
+                    texts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=args.max_prompt_length,
+                ).to(teacher.device)
+                with torch.inference_mode():
+                    generated = teacher.generate(
+                        **inputs,
+                        max_new_tokens=args.max_new_tokens,
+                        do_sample=True,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        pad_token_id=teacher_tokenizer.pad_token_id,
+                        eos_token_id=teacher_tokenizer.eos_token_id,
+                    )
+                responses = teacher_tokenizer.batch_decode(
+                    generated[:, inputs.input_ids.shape[1]:],
+                    skip_special_tokens=True,
+                )
+                for prompt, response in zip(batch_prompts, responses):
+                    reasoning, answer = split_response(response)
+                    sample = {
+                        "prompt": prompt,
+                        "response": {
+                            "role": "assistant",
+                            "reasoning_content": reasoning,
+                            "content": answer,
+                        },
+                    }
+                    output_file.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                    output_file.flush()
+                    progress.update(1)
+        progress.close()
+        del teacher, teacher_tokenizer
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    Logger(f"Teacher 响应数据: {response_path} ({len(prompts)} 个 prompt)", level="info")
+    if args.generate_only:
+        raise SystemExit(0)
+
+    # 4. Student 使用中间文件进行监督训练
+    tokenizer = AutoTokenizer.from_pretrained(args.student_model_path)
+    student = MiniMindLlamaForCausalLM.from_pretrained(args.student_model_path).to(device).train()
+    dataset = SequenceDistillationDataset(response_path, tokenizer, max_length=args.max_seq_len)
+    loader = DataLoader(
+        dataset, batch_size=args.batch_size, shuffle=True,
+        collate_fn=SequenceDistillationCollator(tokenizer.pad_token_id), num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    optimizer = optim.AdamW(student.parameters(), lr=args.learning_rate)
+    updates_per_epoch = math.ceil(len(loader) / args.accumulation_steps)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=updates_per_epoch * args.epochs,
+        eta_min=args.learning_rate * 0.1,
+    )
+
+    wandb_run = None
+    if args.use_wandb:
+        import wandb
+
+        wandb_run = wandb.init(project=args.wandb_project, name="sequence-distillation-single", mode="offline")
+
+    # 5. 使用 Teacher 响应监督 Student
+    optimizer.zero_grad(set_to_none=True)
+    progress = tqdm(total=len(loader) * args.epochs, dynamic_ncols=True)
+    for epoch in range(args.epochs):
+        tail_steps = len(loader) % args.accumulation_steps
+        for step, (input_ids, labels) in enumerate(loader, 1):
+            input_ids, labels = input_ids.to(device), labels.to(device)
+            accumulation = tail_steps if tail_steps and step > len(loader) - tail_steps else args.accumulation_steps
+            with autocast_ctx:
+                outputs = student(input_ids, labels=labels)
+                loss = (outputs.loss + outputs.aux_loss) / accumulation
+            scaler.scale(loss).backward()
+            if step % args.accumulation_steps == 0 or step == len(loader):
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+            progress.update(1)
+            if step % args.log_interval == 0 or step == len(loader):
+                log_loss = loss.item() * accumulation
+                with tqdm.external_write_mode():
+                    Logger(
+                        f"Epoch [{epoch + 1}/{args.epochs}] Step [{step}/{len(loader)}] "
+                        f"loss={log_loss:.4f} lr={optimizer.param_groups[0]['lr']:.8f}", level="train"
+                    )
+                if wandb_run:
+                    wandb_run.log(
+                        {"loss": log_loss, "learning_rate": optimizer.param_groups[0]["lr"], "epoch": epoch + 1})
+    progress.close()
+
+    # 6. 保存 Student
+    student.save_pretrained(args.output_dir, safe_serialization=True)
+    tokenizer.save_pretrained(args.output_dir)
+    Logger(f"模型已保存到 {args.output_dir}", level="save")
+    if wandb_run:
+        wandb_run.finish()

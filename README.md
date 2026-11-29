@@ -513,27 +513,25 @@ python -m aislant_minimind.inference.cli.eval_llm --weight full_sft
 
 ### 3' 知识蒸馏 (Knowledge Distillation, KD)
 
-知识蒸馏大体可以分成黑盒和白盒两类，MiniMind 当前主线两种思路都有涉及，只是侧重点不同。
-* 黑盒蒸馏：更常见，也更贴近当前主线的实际做法。严格来说，它本质上仍然是面向教师输出结果的监督微调，也就是基于硬标签继续训练；只是随着 LLM 的流行，这类“对着强模型输出做 FT”的做法也逐渐被广义地归入了蒸馏范畴，因此通常被称为黑盒蒸馏。它重点学习的是答案、风格和行为模式，学生模型只能看到“老师说了什么”，却看不到老师内部是如何做出这个判断的。像 `DeepSeek R1`、`Qwen3` 的高质量回答，以及 `tool call`、`reasoning`、思维链等数据，都可以看作黑盒蒸馏信号；MiniMind 当前主线 `full_sft` 数据里，其实已经混入了相当一部分这样的思路。
-* 白盒蒸馏：更进一步，不只学习教师给出的最终输出，还去学习教师在 token 分布层面的偏好。相比黑盒蒸馏，它额外利用了教师模型输出层更细粒度的分布信息，因此学生模型学到的不只是“标准答案”，还包括教师在候选 token 之间的相对倾向。对应到 `train_distillation.py`，当前实现是在已经完成 SFT 的权重基础上，继续用教师模型提供的分布信号来训练学生模型，因此更适合作为理解 MiniMind 蒸馏流程的参考实现。
+当前实现支持 Sequence Distillation（序列级蒸馏）：Teacher 先离线生成推理过程和回答，再把这些序列整理成 SFT 数据训练 Student。Teacher 和 Student 不需要使用相同架构、tokenizer 或词表，训练阶段也不需要同时加载两个模型。
 
 黑盒蒸馏本质上等价于对 teacher 生成答案做监督微调：
 ```math
 \mathcal{L}_{blackbox} = \mathrm{CE}(y_{teacher}, p_{student})
 ```
 
-白盒蒸馏则通常在监督损失之外，再额外拟合教师分布：
-```math
-\mathcal{L}_{whitebox} = \alpha \mathcal{L}_{CE} + (1-\alpha) T^2 \mathrm{KL}(p_t^T \parallel p_s^T)
-```
+仓库同时提供两类实现：
 
-仓库中提供的 `train_distillation.py` 更适合作为理解白盒蒸馏流程的参考实现：它完整展示了教师/学生双模型加载、`CE + KL` 混合损失、温度缩放、MoE 与 dense 组合蒸馏，以及断点续训和分布式训练等关键细节。
+* `train_sequence_distillation*.py`：黑盒序列级蒸馏。Teacher 先生成固定序列数据，Student 再进行 SFT；Teacher 与 Student 可以使用不同 tokenizer。
+* `train_logit_distillation*.py`：白盒 Logit 蒸馏。Teacher 与 Student 同时前向，以 `CE + KL` 训练；两者必须共享 tokenizer、词表及 token ID 映射。
 
 ```bash
-# 方式1
-torchrun --nproc_per_node 1 train_distillation.py
-# 方式2
-python train_distillation.py
+# Sequence Distillation 单卡
+python -m aislant_minimind.simple_train.train_sequence_distillation_single \
+    --student_model_path outputs/simple_full_sft_single \
+    --teacher_model_path model_weights/models/DeepSeek-R1-Distill-Qwen-7B \
+    --data_path data/distillation_questions.jsonl \
+    --output_dir outputs/simple_sequence_distillation_single
 ```
 
 ### 4' LoRA (Low-Rank Adaptation)
