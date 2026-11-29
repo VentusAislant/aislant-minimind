@@ -9,7 +9,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 # 多卡：Teacher 生成由 rank 0 执行，完成后所有 rank 训练 Student。
 torchrun --standalone --nproc_per_node=gpu \
     -m aislant_minimind.simple_train.train_seq_distill \
-    --teacher_model_path model_weights/DeepSeek-R1-Distill-Qwen-1.5B \
+    --teacher_model_path model_weights/DeepSeek-R1-Distill-Qwen-7B \
     --student_model_path outputs/simple_full_sft \
     --data_path data/lora_exam.jsonl \
     --seq_data_path outputs/seq_distill_data/lora_exam.jsonl \
