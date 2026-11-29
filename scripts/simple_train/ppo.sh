@@ -6,7 +6,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 torchrun --nproc_per_node=gpu -m aislant_minimind.simple_train.train_ppo \
     --model_path outputs/simple_full_sft \
     --data_path data/rlaif.jsonl \
-    --reward_model_path model_weights/reward_models/internlm2-1_8b-reward \
+    --reward_model_path model_weights/internlm2-1_8b-reward \
     --output_dir outputs/simple_ppo \
     --use_wandb "$@"
 
@@ -14,6 +14,6 @@ torchrun --nproc_per_node=gpu -m aislant_minimind.simple_train.train_ppo \
 # python -m aislant_minimind.simple_train.train_ppo_single \
 #     --model_path outputs/simple_full_sft \
 #     --data_path data/rlaif.jsonl \
-#     --reward_model_path model_weights/reward_models/internlm2-1_8b-reward \
+#     --reward_model_path model_weights/internlm2-1_8b-reward \
 #     --output_dir outputs/simple_ppo_single \
 #     --use_wandb "$@"
