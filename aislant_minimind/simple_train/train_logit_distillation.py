@@ -35,8 +35,8 @@ def parse_args():
     parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_logit_distillation"))
     parser.add_argument("--max_seq_len", type=int, default=768)
     parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--learning_rate", type=float, default=5e-6)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--learning_rate", type=float, default=2e-5)
     parser.add_argument("--accumulation_steps", type=int, default=1)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
@@ -113,6 +113,7 @@ if __name__ == "__main__":
     wandb_run = None
     if args.use_wandb and is_main:
         import wandb
+
         wandb_run = wandb.init(project=args.wandb_project, name=f"logits-distillation-{world_size}gpu", mode="offline")
 
     # 4. CE + KL 蒸馏训练
@@ -161,7 +162,9 @@ if __name__ == "__main__":
                             f"soft={values[2].item():.4f} lr={optimizer.param_groups[0]['lr']:.8f}", level="train"
                         )
                     if wandb_run:
-                        wandb_run.log({"loss": values[0].item(), "hard_loss": values[1].item(), "soft_loss": values[2].item(), "epoch": epoch + 1})
+                        wandb_run.log(
+                            {"loss": values[0].item(), "hard_loss": values[1].item(), "soft_loss": values[2].item(),
+                             "epoch": epoch + 1})
     progress.close()
 
     # 5. 保存 Student
