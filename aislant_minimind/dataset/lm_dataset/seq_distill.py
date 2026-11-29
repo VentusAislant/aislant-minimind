@@ -3,9 +3,11 @@
 import json
 
 import torch
-from datasets import Features, Value, load_dataset
+from datasets import load_dataset
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
+
+from .sft import CHAT_FEATURES
 
 __all__ = ["SeqDistillDataset", "SeqDistillCollator"]
 
@@ -57,20 +59,11 @@ class SeqDistillDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_length = max_length
 
-        features = Features({
-            "conversations": [{
-                "role": Value("string"),
-                "content": Value("string"),
-                "reasoning_content": Value("string"),
-                "tools": Value("string"),
-                "tool_calls": Value("string"),
-            }]
-        })
         self.samples = load_dataset(
             "json",
             data_files=jsonl_path,
             split="train",
-            features=features,
+            features=CHAT_FEATURES,
         )
 
         self.assistant_start_ids = tokenizer(

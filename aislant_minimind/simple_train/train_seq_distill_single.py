@@ -7,7 +7,7 @@ import math
 from contextlib import nullcontext
 from pathlib import Path
 
-import datasets  # noqa: F401
+import datasets
 import torch
 from torch import optim
 from torch.utils.data import DataLoader
@@ -15,6 +15,7 @@ from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ..dataset.lm_dataset import SeqDistillCollator, SeqDistillDataset
+from ..dataset.lm_dataset.sft import CHAT_FEATURES
 from ..model.modeling_minimind_llama import MiniMindLlamaForCausalLM
 from .utils import Logger, resolve_dtype, setup_seed
 
@@ -76,6 +77,35 @@ def extract_prompts(sample):
     return prompts
 
 
+def load_prompts(data_path, max_samples=None):
+    """读取文本或对话 JSONL，并提取用于 Teacher 生成的 Prompt。"""
+    # 对话数据必须显式使用与 SFTDataset 相同的完整 schema；纯文本数据结构
+    # 简单，可以继续交给 datasets 自动推断。
+    first_sample = None
+    with open(data_path, "r", encoding="utf-8") as file:
+        for line in file:
+            if line.strip():
+                first_sample = json.loads(line)
+                break
+    if first_sample is None:
+        return []
+
+    features = CHAT_FEATURES if "conversations" in first_sample else None
+    samples = datasets.load_dataset(
+        "json",
+        data_files=str(data_path),
+        split="train",
+        features=features,
+    )
+
+    prompts = []
+    for sample in samples:
+        prompts.extend(extract_prompts(sample))
+        if max_samples is not None and len(prompts) >= max_samples:
+            return prompts[:max_samples]
+    return prompts
+
+
 def split_response(text):
     text = text.strip()
     if "</think>" not in text:
@@ -106,13 +136,7 @@ if __name__ == "__main__":
     response_path.parent.mkdir(parents=True, exist_ok=True)
 
     # 2. 从原始数据提取 Prompt：每个 user 轮次对应一个 Prompt
-    source_samples = datasets.load_dataset("json", data_files=str(args.data_path), split="train")
-    prompts = []
-    for sample in source_samples:
-        prompts.extend(extract_prompts(sample))
-        if args.max_samples is not None and len(prompts) >= args.max_samples:
-            prompts = prompts[:args.max_samples]
-            break
+    prompts = load_prompts(args.data_path, args.max_samples)
     if not prompts:
         raise ValueError(f"没有从 {args.data_path} 读取到问题")
     completed = 0

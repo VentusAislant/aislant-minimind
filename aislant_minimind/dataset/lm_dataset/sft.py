@@ -12,6 +12,19 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"  # 关闭分词器自己的多线
 __all__ = ["SFTDataset", "SFTCollator"]
 
 
+# SFT、序列级蒸馏等对话数据统一使用这份 schema，避免不同 JSONL 分块
+# 因可选字段缺失而被 datasets 推断成不一致的 Arrow 结构。
+CHAT_FEATURES = Features({
+    'conversations': [{
+        'role': Value('string'),
+        'content': Value('string'),
+        'reasoning_content': Value('string'),
+        'tools': Value('string'),
+        'tool_calls': Value('string')
+    }]
+})
+
+
 class SFTCollator:
     """将监督微调样本动态补齐到当前 batch 的最长长度。"""
 
@@ -59,19 +72,10 @@ class SFTDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_length = max_length
 
-        # 显式声明字段类型，使不同样本缺少可选字段时仍能得到一致的数据结构。
-        features = Features({
-            'conversations': [{
-                'role': Value('string'),
-                'content': Value('string'),
-                'reasoning_content': Value('string'),
-                'tools': Value('string'),
-                'tool_calls': Value('string')
-            }]
-        })
-
         # JSONL 文件统一作为 train split 加载，由 datasets 按索引读取样本。
-        self.samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
+        self.samples = load_dataset(
+            'json', data_files=jsonl_path, split='train', features=CHAT_FEATURES
+        )
 
         # 将 chat template 中 assistant 消息的起止标记提前编码，后续据此寻找监督区间。
         self.assistant_start_ids = tokenizer(

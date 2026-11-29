@@ -14,7 +14,6 @@ __package__ = "aislant_minimind.simple_train"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import datasets  # noqa: F401  # Windows pyarrow/torch DLL conflict workaround
 import torch
 import torch.distributed as dist
 from torch import optim
@@ -26,7 +25,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ..dataset.lm_dataset import SeqDistillCollator, SeqDistillDataset
 from ..model.modeling_minimind_llama import MiniMindLlamaForCausalLM
-from .train_seq_distill_single import extract_prompts, split_response
+from .train_seq_distill_single import load_prompts, split_response
 from .utils import Logger, resolve_dtype, setup_seed
 
 
@@ -109,15 +108,7 @@ if __name__ == "__main__":
         Logger("#" * 80, level="info")
 
         args.seq_data_path.parent.mkdir(parents=True, exist_ok=True)
-        source_samples = datasets.load_dataset(
-            "json", data_files=str(args.data_path), split="train"
-        )
-        prompts = []
-        for sample in source_samples:
-            prompts.extend(extract_prompts(sample))
-            if args.max_samples is not None and len(prompts) >= args.max_samples:
-                prompts = prompts[:args.max_samples]
-                break
+        prompts = load_prompts(args.data_path, args.max_samples)
         if not prompts:
             raise ValueError(f"没有从 {args.data_path} 读取到问题")
 
@@ -217,7 +208,7 @@ if __name__ == "__main__":
         )
 
     if ddp:
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
 
     if is_main:
         Logger("#" * 80, level="info")
@@ -330,7 +321,7 @@ if __name__ == "__main__":
 
     # 6. 保存蒸馏后的完整 Student 模型
     if ddp:
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
     if is_main:
         Logger("#" * 80, level="info")
         Logger("## 3. 保存蒸馏模型", level="info")
