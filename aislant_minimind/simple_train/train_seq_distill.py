@@ -141,7 +141,7 @@ if __name__ == "__main__":
                 teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
             teacher = AutoModelForCausalLM.from_pretrained(
                 args.teacher_model_path,
-                torch_dtype=dtype,
+                dtype=dtype,
             ).to(device).eval()
 
             progress = tqdm(total=len(remaining), desc="Teacher responses", dynamic_ncols=True)

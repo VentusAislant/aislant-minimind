@@ -177,7 +177,7 @@ if __name__ == "__main__":
             teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
         teacher = AutoModelForCausalLM.from_pretrained(
             args.teacher_model_path,
-            torch_dtype=dtype,
+            dtype=dtype,
             device_map="auto" if device.type == "cuda" else None,
         ).eval()
         if device.type == "cpu":
