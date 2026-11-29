@@ -183,7 +183,13 @@ if __name__ == "__main__":
         if device.type == "cpu":
             teacher = teacher.to(device)
 
-        progress = tqdm(total=len(remaining), desc="Teacher responses", dynamic_ncols=True)
+        progress = tqdm(
+            total=len(prompts),
+            initial=completed,
+            desc="Teacher responses",
+            unit="response",
+            dynamic_ncols=True,
+        )
         with response_path.open("a", encoding="utf-8") as output_file:
             for start in range(0, len(remaining), args.response_batch_size):
                 batch_prompts = remaining[start:start + args.response_batch_size]
@@ -227,7 +233,8 @@ if __name__ == "__main__":
                     }
                     output_file.write(json.dumps(sample, ensure_ascii=False) + "\n")
                     output_file.flush()
-                    progress.update(1)
+                # 一次更新整个 batch，避免把整批耗时错误显示成单条样本耗时。
+                progress.update(len(responses))
         progress.close()
         del teacher, teacher_tokenizer
         gc.collect()
