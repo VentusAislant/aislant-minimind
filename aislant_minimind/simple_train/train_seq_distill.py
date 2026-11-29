@@ -7,6 +7,7 @@ import math
 import os
 import sys
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 
 # 使用 python xxx/train_seq_distill.py 直接运行时，补充当前模块所属的包。
@@ -68,10 +69,47 @@ def init_distributed():
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     backend = "nccl" if torch.cuda.is_available() else "gloo"
-    dist.init_process_group(backend=backend)
+    # rank 0 会先独自执行耗时较长的 Teacher 生成，其他 rank 需要等待。
+    # 默认 10 分钟超时不够，这里允许最长等待 7 天。
+    dist.init_process_group(backend=backend, timeout=timedelta(days=7))
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
     return True, rank, local_rank, world_size
+
+
+def rank_range(total, rank, world_size):
+    """把连续的 Prompt 均分给各 rank，例如 10000/2 -> [0,5000)、[5000,10000)。"""
+    return total * rank // world_size, total * (rank + 1) // world_size
+
+
+def shard_path(data_path, rank):
+    """生成中断时保留的隐藏分片文件路径。"""
+    return data_path.with_name(f".{data_path.name}.rank{rank}.jsonl")
+
+
+def validate_seq_file(path, prompts, start_index=0, expected_count=None):
+    """检查响应文件与对应 Prompt 是否逐条一致，并返回有效样本数。"""
+    if not path.exists():
+        return 0
+    count = 0
+    with path.open("r", encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            if not line.strip():
+                continue
+            sample = json.loads(line)
+            conversations = sample.get("conversations")
+            prompt_index = start_index + count
+            if (
+                not conversations
+                or conversations[-1].get("role") != "assistant"
+                or prompt_index >= len(prompts)
+                or conversations[:-1] != prompts[prompt_index]
+            ):
+                raise ValueError(f"{path} 第 {line_number} 行与 Prompt 不一致")
+            count += 1
+    if expected_count is not None and count > expected_count:
+        raise ValueError(f"{path} 响应数量 {count} 超过分片大小 {expected_count}")
+    return count
 
 
 if __name__ == "__main__":
@@ -101,39 +139,68 @@ if __name__ == "__main__":
     autocast_ctx = nullcontext() if device.type == "cpu" else torch.amp.autocast("cuda", dtype=dtype)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and dtype == torch.float16))
 
-    # 2. rank 0 使用 Teacher 生成响应，其他 rank 在 barrier 等待。
+    # 2. 每个 rank 在自己的 GPU 上加载 Teacher，并生成一段连续的 Prompt。
     if is_main:
         Logger("#" * 80, level="info")
-        Logger("## 1. Teacher 生成响应数据", level="info")
+        Logger("## 1. Teacher 多卡生成响应数据", level="info")
         Logger("#" * 80, level="info")
 
-        args.seq_data_path.parent.mkdir(parents=True, exist_ok=True)
-        prompts = load_prompts(args.data_path, args.max_samples)
-        if not prompts:
-            raise ValueError(f"没有从 {args.data_path} 读取到问题")
+    args.seq_data_path.parent.mkdir(parents=True, exist_ok=True)
+    prompts = load_prompts(args.data_path, args.max_samples)
+    if not prompts:
+        raise ValueError(f"没有从 {args.data_path} 读取到问题")
 
-        completed = 0
-        if args.seq_data_path.exists():
-            with args.seq_data_path.open("r", encoding="utf-8") as file:
-                for line_number, line in enumerate(file, start=1):
-                    if not line.strip():
-                        continue
-                    generated_sample = json.loads(line)
-                    conversations = generated_sample.get("conversations")
-                    if not conversations or conversations[-1].get("role") != "assistant":
-                        raise ValueError(
-                            f"{args.seq_data_path} 第 {line_number} 行不是有效的蒸馏样本"
-                        )
-                    if completed >= len(prompts) or conversations[:-1] != prompts[completed]:
-                        raise ValueError(
-                            f"{args.seq_data_path} 第 {line_number} 行与当前 Prompt 不一致，"
-                            "请更换 seq_data_path 后重新生成"
-                        )
-                    completed += 1
-        if completed:
-            Logger(f"发现已有 Teacher 响应: {completed}/{len(prompts)}", level="info")
+    ranges = [rank_range(len(prompts), current_rank, world_size) for current_rank in range(world_size)]
+    shard_paths = [shard_path(args.seq_data_path, current_rank) for current_rank in range(world_size)]
 
-        remaining = prompts[completed:]
+    # 兼容之前单卡生成的部分最终文件：首次切换多卡时把已有响应迁移到对应分片。
+    generation_complete = False
+    if is_main:
+        final_count = validate_seq_file(args.seq_data_path, prompts)
+        generation_complete = final_count == len(prompts)
+        if final_count and not generation_complete and not any(path.exists() for path in shard_paths):
+            shard_files = [path.open("w", encoding="utf-8") for path in shard_paths]
+            try:
+                with args.seq_data_path.open("r", encoding="utf-8") as source_file:
+                    prompt_index = 0
+                    for line in source_file:
+                        if not line.strip():
+                            continue
+                        owner = min(
+                            current_rank
+                            for current_rank, (_, end) in enumerate(ranges)
+                            if prompt_index < end
+                        )
+                        shard_files[owner].write(line)
+                        prompt_index += 1
+            finally:
+                for file in shard_files:
+                    file.close()
+
+    complete_flag = torch.tensor([int(generation_complete)], device=device)
+    if ddp:
+        dist.broadcast(complete_flag, src=0)
+        dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
+    generation_complete = bool(complete_flag.item())
+
+    if not generation_complete:
+        range_start, range_end = ranges[rank]
+        rank_prompts = prompts[range_start:range_end]
+        rank_shard = shard_paths[rank]
+        rank_shard.touch(exist_ok=True)
+        completed = validate_seq_file(
+            rank_shard,
+            prompts,
+            start_index=range_start,
+            expected_count=len(rank_prompts),
+        )
+        Logger(
+            f"Rank {rank}: Prompt [{range_start}, {range_end}), "
+            f"已有 {completed}/{len(rank_prompts)}",
+            level="info",
+        )
+
+        remaining = rank_prompts[completed:]
         if remaining:
             teacher_tokenizer = AutoTokenizer.from_pretrained(args.teacher_model_path)
             teacher_tokenizer.padding_side = "left"
@@ -145,15 +212,16 @@ if __name__ == "__main__":
             ).to(device).eval()
 
             progress = tqdm(
-                total=len(prompts),
+                total=len(rank_prompts),
                 initial=completed,
-                desc="Teacher responses",
+                desc=f"Teacher rank {rank}",
                 unit="response",
+                position=rank,
                 dynamic_ncols=True,
             )
-            with args.seq_data_path.open("a", encoding="utf-8") as output_file:
-                for start in range(0, len(remaining), args.response_batch_size):
-                    batch_prompts = remaining[start:start + args.response_batch_size]
+            with rank_shard.open("a", encoding="utf-8") as output_file:
+                for batch_start in range(0, len(remaining), args.response_batch_size):
+                    batch_prompts = remaining[batch_start:batch_start + args.response_batch_size]
                     texts = [
                         teacher_tokenizer.apply_chat_template(
                             prompt,
@@ -194,7 +262,6 @@ if __name__ == "__main__":
                         }
                         output_file.write(json.dumps(sample, ensure_ascii=False) + "\n")
                         output_file.flush()
-                    # 一次更新整个 batch，避免把整批耗时错误显示成单条样本耗时。
                     progress.update(len(responses))
             progress.close()
             del teacher, teacher_tokenizer
@@ -202,20 +269,43 @@ if __name__ == "__main__":
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        with args.seq_data_path.open("r", encoding="utf-8") as file:
-            generated_count = sum(1 for line in file if line.strip())
-        if generated_count != len(prompts):
-            raise RuntimeError(
-                f"Teacher 响应数量不一致: prompts={len(prompts)}, responses={generated_count}"
-            )
+        if ddp:
+            dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
+
+        # rank 0 按 rank 顺序合并连续分片，因此最终顺序与原始 Prompt 完全一致。
+        if is_main:
+            temporary_path = args.seq_data_path.with_suffix(args.seq_data_path.suffix + ".tmp")
+            with temporary_path.open("w", encoding="utf-8") as output_file:
+                for current_rank, path in enumerate(shard_paths):
+                    start, end = ranges[current_rank]
+                    count = validate_seq_file(
+                        path,
+                        prompts,
+                        start_index=start,
+                        expected_count=end - start,
+                    )
+                    if count != end - start:
+                        raise RuntimeError(
+                            f"Rank {current_rank} 响应不完整: {count}/{end - start}"
+                        )
+                    with path.open("r", encoding="utf-8") as shard_file:
+                        for line in shard_file:
+                            if line.strip():
+                                output_file.write(line)
+            temporary_path.replace(args.seq_data_path)
+            for path in shard_paths:
+                path.unlink()
+
+        if ddp:
+            dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
+
+    if is_main:
+        generated_count = validate_seq_file(args.seq_data_path, prompts)
         Logger(
             f"Teacher 响应数据已完整: {args.seq_data_path} "
             f"({generated_count}/{len(prompts)})",
             level="info",
         )
-
-    if ddp:
-        dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
 
     if is_main:
         Logger("#" * 80, level="info")

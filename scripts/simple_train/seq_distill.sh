@@ -15,7 +15,7 @@ torchrun --standalone --nproc_per_node=gpu \
     --seq_data_path outputs/seq_distill_data/sft_t2t_mini.jsonl \
     --output_dir outputs/simple_full_sft/distill/simple_seq_distill \
     --max_samples 10000 \
-    --response_batch_size 128 \
+    --response_batch_size 64 \
     --use_wandb \
     "$@"
 
