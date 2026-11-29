@@ -252,7 +252,7 @@ if __name__ == "__main__":
     parser.add_argument("--model_path", type=str, required=True, help="SFT 模型 Hugging Face 目录")
     parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_agent_single"))
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数")
-    parser.add_argument("--batch_size", type=int, default=32, help="批次大小")
+    parser.add_argument("--batch_size", type=int, default=16, help="批次大小")
     parser.add_argument("--learning_rate", type=float, default=3e-7, help="学习率")
     parser.add_argument("--dtype", type=str, default="bfloat16", help="数据类型 bfloat16/float16")
     parser.add_argument("--num_workers", type=int, default=8, help="数据加载线程数")
