@@ -21,6 +21,7 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 from ..model.modeling_minimind_llama import MiniMindLlamaConfig as MiniMindConfig, MiniMindLlamaForCausalLM as MiniMindForCausalLM
 from ..dataset.lm_dataset import AgentRLDataset
@@ -233,7 +234,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
                 valid_call_count += int(bool(name in valid_names and check and check(raw)))
             tool_gap = abs(valid_call_count - len(gt)) + max(0, len(tool_calls) - valid_call_count)  # tool数差值
             reward += 0.5 if tool_gap == 0 else -0.5 * tool_gap  # tool对齐分
-            
+
             final_text = "" if unfinished else (answer.split('</tool_call>')[-1] if '</tool_call>' in answer else answer)
             verified = validate_gt_in_text(final_text, gt) if gt else set()
             if gt: reward += 2.5 * len(verified) / len(gt)  # GT分
@@ -243,127 +244,6 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
     return rewards
 
 # ================================ 工具与 Reward = End ================================
-def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model=None, start_step=0, wandb=None, use_sglang=False):
-    for step, batch in enumerate(loader, start=start_step + 1):
-        messages_batch = batch['messages']
-        tools_batch = batch['tools']
-        gt_batch = batch['gt']
-
-        with torch.no_grad():
-            completions, contexts, prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch, turn_outputs_batch, unfinished_batch = rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, args.num_generations, max_turns=3, max_new_tokens=args.max_gen_len, thinking_ratio=args.thinking_ratio, device=args.device)
-
-        prompts = [tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=True, tools=t) for m, t in zip(messages_batch, tools_batch)]
-        packed_samples = []
-        for p, r, m, old_lp in zip(prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch):
-            ids = p + r
-            mask = [0] * len(p) + m
-            old_logps = [0.0] * max(len(p) - 1, 0) + old_lp
-            if len(ids) > args.max_total_len:
-                ids = ids[-args.max_total_len:]
-                mask = mask[-args.max_total_len:]
-                old_logps = old_logps[-(len(ids) - 1):]
-            prompt_len = next((i for i, v in enumerate(mask) if v == 1), len(mask))
-            packed_samples.append((ids, mask, prompt_len, old_logps))
-        seq_lens = torch.tensor([len(ids) for ids, _, _, _ in packed_samples], device=args.device)
-        max_len = seq_lens.max().item()
-        input_ids = torch.tensor([ids + [tokenizer.pad_token_id] * (max_len - len(ids)) for ids, _, _, _ in packed_samples], device=args.device)
-        prompt_lens = torch.tensor([prompt_len for _, _, prompt_len, _ in packed_samples], device=args.device)
-        full_response_masks = torch.tensor([mask + [0] * (max_len - len(mask)) for _, mask, _, _ in packed_samples], device=args.device, dtype=torch.float32)
-        old_per_token_logps = torch.tensor([old_logps + [0.0] * ((max_len - 1) - len(old_logps)) for _, _, _, old_logps in packed_samples], device=args.device, dtype=torch.float32)
-        full_mask = (torch.arange(max_len, device=args.device).unsqueeze(0) < seq_lens.unsqueeze(1)).long()
-
-        rewards = calculate_rewards(prompts, completions, gt_batch, tools_batch, args.num_generations, reward_model, device=args.device, turn_outputs_batch=turn_outputs_batch, unfinished_batch=unfinished_batch)
-
-        with autocast_ctx:
-            res = model(input_ids, attention_mask=full_mask)
-            aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
-            logits = res.logits[:, :-1, :]
-            per_token_logps = F.log_softmax(logits, dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
-
-        with torch.no_grad():
-            ref_per_token_logps = compute_per_token_logps(ref_model, input_ids, input_ids.size(1) - 1, attention_mask=full_mask)
-
-        completion_mask = full_response_masks[:, 1:]
-        is_eos = (input_ids[:, 1:] == tokenizer.eos_token_id) & completion_mask.bool()
-        eos_idx = torch.full((completion_mask.size(0),), completion_mask.size(1) - 1, device=args.device, dtype=torch.long)
-        has_eos = is_eos.any(dim=1)
-        eos_idx[has_eos] = is_eos.int().argmax(dim=1)[has_eos]
-        pos = torch.arange(completion_mask.size(1), device=args.device).unsqueeze(0)
-        completion_mask = completion_mask * (pos <= eos_idx.unsqueeze(1)).float()
-        token_counts = completion_mask.sum(dim=1)
-        valid_rows = token_counts > 0
-
-        if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
-            for i in range(len(messages_batch)):
-                Logger(f"[DEBUG] step={step}, gt[{i}]: {repr(gt_batch[i])}")
-                Logger('-'*100)
-                for j in range(args.num_generations):
-                    idx = i * args.num_generations + j
-                    plen, slen = prompt_lens[idx].item(), seq_lens[idx].item()
-                    Logger(f"{'=' * 30} [DEBUG] gen[{i}][{j}] CONTEXT_BEGIN {'=' * 30}")
-                    Logger(contexts[idx])
-                    Logger(f"{'=' * 31} [DEBUG] gen[{i}][{j}] CONTEXT_END {'=' * 31}")
-                    Logger(f"[DEBUG] gen[{i}][{j}] prompt_len={plen}, seq_len={slen}")
-                    tokens = input_ids[idx, plen:slen].tolist()
-                    text = tokenizer.decode(tokens, skip_special_tokens=False)
-                    Logger(f"{'=' * 28} [DEBUG] gen[{i}][{j}] COMPLETION_BEGIN [{plen}:{slen}] {'=' * 28}")
-                    Logger(text)
-                    Logger(f"{'=' * 29} [DEBUG] gen[{i}][{j}] COMPLETION_END {'=' * 29}")
-                    Logger(f"[DEBUG] gen[{i}][{j}] reward={rewards[idx].item():.4f}")
-                    Logger('='*100)
-
-        grouped_rewards = rewards.view(-1, args.num_generations)
-        mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
-        std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)
-        advantages = (rewards - mean_r) / (std_r + 1e-4)
-
-        kl_div = ref_per_token_logps - per_token_logps
-        per_token_kl = torch.exp(kl_div) - kl_div - 1
-        ratio = torch.exp(per_token_logps - old_per_token_logps)
-        if args.loss_type == "cispo":
-            clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
-            per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
-        else:
-            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
-            per_token_loss1 = ratio * advantages.unsqueeze(1)
-            per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
-            per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
-        policy_loss = (((per_token_loss * completion_mask).sum(dim=1)[valid_rows] / token_counts[valid_rows].clamp(min=1)).mean()
-                       if valid_rows.any() else per_token_loss.sum() * 0.0)
-        loss = (policy_loss + aux_loss) / args.accumulation_steps
-        loss.backward()
-
-        if step % args.accumulation_steps == 0 or step == iters:
-            if args.grad_clip > 0: torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step(); scheduler.step(); optimizer.zero_grad()
-
-        if step % args.log_interval == 0 or step == iters:
-            pl = loss.item() * args.accumulation_steps
-            ar = rewards.mean().item()
-            al = token_counts.float().mean().item()
-            kl = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(token_counts.sum().item(), 1)
-            gs = grouped_rewards.std(dim=1, unbiased=False).mean().item()
-            am, ast = advantages.mean().item(), advantages.std().item()
-            lr = optimizer.param_groups[0]['lr']
-            Logger(f'Epoch:[{epoch+1}/{args.epochs}]({step}/{iters}), Reward:{ar:.4f}, KL:{kl:.4f}, GrpStd:{gs:.4f}, AdvStd:{ast:.4f}, Loss:{pl:.4f}, AvgLen:{al:.2f}, AdvMean:{am:.4f}, LR:{lr:.8f}')
-            if wandb and is_main_process():
-                wandb.log({"reward":ar,"kl_ref":kl,"group_reward_std":gs,"advantages_std":ast,"policy_loss":pl,"avg_response_len":al,"advantages_mean":am,"learning_rate":lr})
-
-        if step == iters and is_main_process():
-            model.eval()
-            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
-            raw_model = getattr(raw_model, '_orig_mod', raw_model)
-            args.output_dir.mkdir(parents=True, exist_ok=True)
-            raw_model.save_pretrained(args.output_dir, safe_serialization=True)
-            tokenizer.save_pretrained(args.output_dir)
-            model.train()
-
-        if step % args.save_interval == 0 or step == iters: rollout_engine.update_policy(model)
-
-        del per_token_logps, ref_per_token_logps
-        del completions, rewards, grouped_rewards, mean_r, std_r, advantages, completion_mask
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MiniMind Agent RL")
     parser.add_argument("--model_path", type=str, required=True, help="SFT 模型 Hugging Face 目录")
@@ -376,7 +256,7 @@ if __name__ == "__main__":
     parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
-    parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
+    parser.add_argument("--policy_sync_interval", type=int, default=10, help="SGLang rollout 模型权重同步间隔")
     parser.add_argument('--max_seq_len', default=1024, type=int, help="最大序列长度")
     parser.add_argument("--max_gen_len", type=int, default=768, help="单次最大生成长度")
     parser.add_argument("--max_total_len", type=int, default=2500, help="训练侧最终总长度上界")
@@ -457,8 +337,14 @@ if __name__ == "__main__":
     if dist.is_initialized():
         # 同 train_ppo：RoPE buffer 各 rank 一致，每步广播纯属浪费
         model = DistributedDataParallel(model, device_ids=[local_rank], broadcast_buffers=False)
-    rollout_engine.update_policy(model)
+    if args.rollout_engine == "sglang":
+        rollout_engine.update_policy(model)
 
+    progress = tqdm(
+        total=iters * args.epochs,
+        disable=not is_main_process(),
+        dynamic_ncols=True,
+    )
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
         setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
@@ -466,10 +352,141 @@ if __name__ == "__main__":
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn)
         if skip > 0:
-            Logger(f'Epoch [{epoch+1}/{args.epochs}]: skip {start_step} steps')
-            rl_train_epoch(epoch, loader, len(loader) + skip, rollout_engine, ref_model, reward_model, start_step, wandb, use_sglang = (args.rollout_engine == "sglang"))
-        else:
-            rl_train_epoch(epoch, loader, len(loader), rollout_engine, ref_model, reward_model, 0, wandb, use_sglang = (args.rollout_engine == "sglang"))
+            Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
+        iters = len(loader) + skip
+        start_at = start_step if skip > 0 else 0
+        for step, batch in enumerate(loader, start=start_at + 1):
+            messages_batch = batch['messages']
+            tools_batch = batch['tools']
+            gt_batch = batch['gt']
+
+            with torch.no_grad():
+                completions, contexts, prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch, turn_outputs_batch, unfinished_batch = rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, args.num_generations, max_turns=3, max_new_tokens=args.max_gen_len, thinking_ratio=args.thinking_ratio, device=args.device)
+
+            prompts = [tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=True, tools=t) for m, t in zip(messages_batch, tools_batch)]
+            packed_samples = []
+            for p, r, m, old_lp in zip(prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch):
+                ids = p + r
+                mask = [0] * len(p) + m
+                old_logps = [0.0] * max(len(p) - 1, 0) + old_lp
+                if len(ids) > args.max_total_len:
+                    ids = ids[-args.max_total_len:]
+                    mask = mask[-args.max_total_len:]
+                    old_logps = old_logps[-(len(ids) - 1):]
+                prompt_len = next((i for i, v in enumerate(mask) if v == 1), len(mask))
+                packed_samples.append((ids, mask, prompt_len, old_logps))
+            seq_lens = torch.tensor([len(ids) for ids, _, _, _ in packed_samples], device=args.device)
+            max_len = seq_lens.max().item()
+            input_ids = torch.tensor([ids + [tokenizer.pad_token_id] * (max_len - len(ids)) for ids, _, _, _ in packed_samples], device=args.device)
+            prompt_lens = torch.tensor([prompt_len for _, _, prompt_len, _ in packed_samples], device=args.device)
+            full_response_masks = torch.tensor([mask + [0] * (max_len - len(mask)) for _, mask, _, _ in packed_samples], device=args.device, dtype=torch.float32)
+            old_per_token_logps = torch.tensor([old_logps + [0.0] * ((max_len - 1) - len(old_logps)) for _, _, _, old_logps in packed_samples], device=args.device, dtype=torch.float32)
+            full_mask = (torch.arange(max_len, device=args.device).unsqueeze(0) < seq_lens.unsqueeze(1)).long()
+
+            rewards = calculate_rewards(prompts, completions, gt_batch, tools_batch, args.num_generations, reward_model, device=args.device, turn_outputs_batch=turn_outputs_batch, unfinished_batch=unfinished_batch)
+
+            with autocast_ctx:
+                res = model(input_ids, attention_mask=full_mask)
+                aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+                logits = res.logits[:, :-1, :]
+                per_token_logps = F.log_softmax(logits, dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+
+            with torch.no_grad():
+                ref_per_token_logps = compute_per_token_logps(ref_model, input_ids, input_ids.size(1) - 1, attention_mask=full_mask)
+
+            completion_mask = full_response_masks[:, 1:]
+            is_eos = (input_ids[:, 1:] == tokenizer.eos_token_id) & completion_mask.bool()
+            eos_idx = torch.full((completion_mask.size(0),), completion_mask.size(1) - 1, device=args.device, dtype=torch.long)
+            has_eos = is_eos.any(dim=1)
+            eos_idx[has_eos] = is_eos.int().argmax(dim=1)[has_eos]
+            pos = torch.arange(completion_mask.size(1), device=args.device).unsqueeze(0)
+            completion_mask = completion_mask * (pos <= eos_idx.unsqueeze(1)).float()
+            token_counts = completion_mask.sum(dim=1)
+            valid_rows = token_counts > 0
+
+            if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
+                for i in range(len(messages_batch)):
+                    Logger(f"[DEBUG] step={step}, gt[{i}]: {repr(gt_batch[i])}")
+                    Logger('-'*100)
+                    for j in range(args.num_generations):
+                        idx = i * args.num_generations + j
+                        plen, slen = prompt_lens[idx].item(), seq_lens[idx].item()
+                        Logger(f"{'=' * 30} [DEBUG] gen[{i}][{j}] CONTEXT_BEGIN {'=' * 30}")
+                        Logger(contexts[idx])
+                        Logger(f"{'=' * 31} [DEBUG] gen[{i}][{j}] CONTEXT_END {'=' * 31}")
+                        Logger(f"[DEBUG] gen[{i}][{j}] prompt_len={plen}, seq_len={slen}")
+                        tokens = input_ids[idx, plen:slen].tolist()
+                        text = tokenizer.decode(tokens, skip_special_tokens=False)
+                        Logger(f"{'=' * 28} [DEBUG] gen[{i}][{j}] COMPLETION_BEGIN [{plen}:{slen}] {'=' * 28}")
+                        Logger(text)
+                        Logger(f"{'=' * 29} [DEBUG] gen[{i}][{j}] COMPLETION_END {'=' * 29}")
+                        Logger(f"[DEBUG] gen[{i}][{j}] reward={rewards[idx].item():.4f}")
+                        Logger('='*100)
+
+            grouped_rewards = rewards.view(-1, args.num_generations)
+            mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
+            std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)
+            advantages = (rewards - mean_r) / (std_r + 1e-4)
+
+            kl_div = ref_per_token_logps - per_token_logps
+            per_token_kl = torch.exp(kl_div) - kl_div - 1
+            ratio = torch.exp(per_token_logps - old_per_token_logps)
+            if args.loss_type == "cispo":
+                clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
+                per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+            else:
+                clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
+                per_token_loss1 = ratio * advantages.unsqueeze(1)
+                per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
+                per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+            policy_loss = (((per_token_loss * completion_mask).sum(dim=1)[valid_rows] / token_counts[valid_rows].clamp(min=1)).mean()
+                           if valid_rows.any() else per_token_loss.sum() * 0.0)
+            loss = (policy_loss + aux_loss) / args.accumulation_steps
+            loss.backward()
+
+            if step % args.accumulation_steps == 0 or step == iters:
+                if args.grad_clip > 0: torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step(); scheduler.step(); optimizer.zero_grad()
+
+            if step % args.log_interval == 0 or step == iters:
+                pl = loss.item() * args.accumulation_steps
+                ar = rewards.mean().item()
+                al = token_counts.float().mean().item()
+                kl = ((ref_per_token_logps - per_token_logps) * completion_mask).sum().item() / max(token_counts.sum().item(), 1)
+                gs = grouped_rewards.std(dim=1, unbiased=False).mean().item()
+                am, ast = advantages.mean().item(), advantages.std().item()
+                lr = optimizer.param_groups[0]['lr']
+                if is_main_process():
+                    with tqdm.external_write_mode():
+                        Logger(f'Epoch [{epoch + 1}/{args.epochs}] Step [{step}/{iters}] '
+                               f'reward={ar:.4f} kl_ref={kl:.4f} group_std={gs:.4f} '
+                               f'adv_std={ast:.4f} loss={pl:.4f} avg_len={al:.2f} '
+                               f'adv_mean={am:.4f} lr={lr:.8f}', level="train")
+                if wandb and is_main_process():
+                    wandb.log({"reward":ar,"kl_ref":kl,"group_reward_std":gs,"advantages_std":ast,"policy_loss":pl,"avg_response_len":al,"advantages_mean":am,"learning_rate":lr})
+
+            if step == iters and is_main_process():
+                model.eval()
+                raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+                raw_model = getattr(raw_model, '_orig_mod', raw_model)
+                args.output_dir.mkdir(parents=True, exist_ok=True)
+                raw_model.save_pretrained(args.output_dir, safe_serialization=True)
+                tokenizer.save_pretrained(args.output_dir)
+                model.train()
+
+            if args.rollout_engine == "sglang" and (
+                step % args.policy_sync_interval == 0 or step == iters
+            ):
+                rollout_engine.update_policy(model)
+
+            if is_main_process():
+                progress.update(1)
+
+            del per_token_logps, ref_per_token_logps
+            del completions, rewards, grouped_rewards, mean_r, std_r, advantages, completion_mask
+
+
+    progress.close()
 
     if dist.is_initialized():
         dist.barrier()

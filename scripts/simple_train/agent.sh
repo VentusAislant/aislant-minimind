@@ -6,9 +6,14 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 torchrun --nproc_per_node=gpu -m aislant_minimind.simple_train.train_agent \
     --model_path outputs/simple_full_sft \
     --data_path data/agent_rl.jsonl \
-    --reward_model_path model_weights/reward_models/internlm2-1_8b-reward \
+    --reward_model_path model_weights/internlm2-1_8b-reward \
     --output_dir outputs/simple_agent \
     --use_wandb "$@"
 
-## 单卡：将上面的 torchrun 命令换成以下命令，其余参数保持一致。
-#python -m aislant_minimind.simple_train.train_agent_single ...
+## 单卡版本：
+# python -m aislant_minimind.simple_train.train_agent_single \
+#     --model_path outputs/simple_full_sft \
+#     --data_path data/agent_rl.jsonl \
+#     --reward_model_path model_weights/internlm2-1_8b-reward \
+#     --output_dir outputs/simple_agent_single \
+#     --use_wandb "$@"

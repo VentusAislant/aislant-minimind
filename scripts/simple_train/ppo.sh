@@ -8,6 +8,8 @@ torchrun --nproc_per_node=gpu -m aislant_minimind.simple_train.train_ppo \
     --data_path data/rlaif.jsonl \
     --reward_model_path model_weights/internlm2-1_8b-reward \
     --output_dir outputs/simple_ppo \
+    --batch_size 64 \
+    --max_gen_len 512 \
     --use_wandb "$@"
 
 ## 单卡版本：
@@ -16,4 +18,6 @@ torchrun --nproc_per_node=gpu -m aislant_minimind.simple_train.train_ppo \
 #     --data_path data/rlaif.jsonl \
 #     --reward_model_path model_weights/internlm2-1_8b-reward \
 #     --output_dir outputs/simple_ppo_single \
+#     --batch_size 64 \
+#     --max_gen_len 512 \
 #     --use_wandb "$@"
