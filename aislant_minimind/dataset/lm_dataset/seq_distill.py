@@ -61,10 +61,22 @@ class SeqDistillDataset(Dataset):
 
         self.samples = load_dataset(
             "json",
-            data_files=jsonl_path,
+            data_files=str(jsonl_path),
             split="train",
             features=CHAT_FEATURES,
         )
+        self.total_samples = self.samples.num_rows
+
+        # 只要求最终回答非空；reasoning_content 可以为空。
+        self.samples = self.samples.filter(
+            lambda sample: bool(sample["conversations"])
+            and sample["conversations"][-1].get("role") == "assistant"
+            and bool((sample["conversations"][-1].get("content") or "").strip()),
+            desc="Filtering Teacher answers",
+        )
+        self.valid_samples = self.samples.num_rows
+        if self.valid_samples == 0:
+            raise ValueError("没有包含完整 content 的 Teacher 响应")
 
         self.assistant_start_ids = tokenizer(
             "<|im_start|>assistant\n",

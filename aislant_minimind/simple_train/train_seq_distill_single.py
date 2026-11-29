@@ -134,14 +134,25 @@ if __name__ == "__main__":
 
     response_path = args.seq_data_path or args.output_dir / "seq_distill.jsonl"
     response_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path = response_path.with_name(f".{response_path.name}.raw.jsonl")
+    complete_path = response_path.with_name(f".{response_path.name}.complete.json")
 
     # 2. 从原始数据提取 Prompt：每个 user 轮次对应一个 Prompt
     prompts = load_prompts(args.data_path, args.max_samples)
     if not prompts:
         raise ValueError(f"没有从 {args.data_path} 读取到问题")
-    completed = 0
-    if response_path.exists():
-        with response_path.open("r", encoding="utf-8") as file:
+    generation_complete = complete_path.exists() and response_path.exists()
+    if generation_complete:
+        metadata = json.loads(complete_path.read_text(encoding="utf-8"))
+        if metadata.get("total_prompts") != len(prompts):
+            raise ValueError("已有蒸馏数据使用了不同的 max_samples，请更换 seq_data_path")
+    elif response_path.exists() and not raw_path.exists():
+        # 兼容旧版直接写最终文件的断点，将其转成隐藏原始文件继续生成。
+        response_path.replace(raw_path)
+
+    completed = len(prompts) if generation_complete else 0
+    if raw_path.exists() and not generation_complete:
+        with raw_path.open("r", encoding="utf-8") as file:
             for line_number, line in enumerate(file, start=1):
                 if not line.strip():
                     continue
@@ -149,17 +160,17 @@ if __name__ == "__main__":
                 conversations = generated_sample.get("conversations")
                 if not conversations:
                     raise ValueError(
-                        f"{response_path} 第 {line_number} 行不是有效的 conversations 格式"
+                        f"{raw_path} 第 {line_number} 行不是有效的 conversations 格式"
                     )
                 if conversations[-1].get("role") != "assistant":
                     raise ValueError(
-                        f"{response_path} 第 {line_number} 行最后一条消息不是 assistant 回复"
+                        f"{raw_path} 第 {line_number} 行最后一条消息不是 assistant 回复"
                     )
                 if completed >= len(prompts):
                     raise ValueError("响应数据行数多于输入 Prompt 数")
                 if conversations[:-1] != prompts[completed]:
                     raise ValueError(
-                        f"{response_path} 第 {line_number} 行与当前输入数据中的 Prompt 不一致，"
+                        f"{raw_path} 第 {line_number} 行与当前输入数据中的 Prompt 不一致，"
                         "请更换 seq_data_path 后重新生成"
                     )
                 completed += 1
@@ -190,7 +201,7 @@ if __name__ == "__main__":
             unit="response",
             dynamic_ncols=True,
         )
-        with response_path.open("a", encoding="utf-8") as output_file:
+        with raw_path.open("a", encoding="utf-8") as output_file:
             for start in range(0, len(remaining), args.response_batch_size):
                 batch_prompts = remaining[start:start + args.response_batch_size]
                 texts = [
@@ -218,12 +229,17 @@ if __name__ == "__main__":
                         pad_token_id=teacher_tokenizer.pad_token_id,
                         eos_token_id=teacher_tokenizer.eos_token_id,
                     )
+                continuation_ids = generated[:, inputs.input_ids.shape[1]:]
                 responses = teacher_tokenizer.batch_decode(
-                    generated[:, inputs.input_ids.shape[1]:],
+                    continuation_ids,
                     skip_special_tokens=True,
                 )
-                for prompt, response in zip(batch_prompts, responses):
-                    reasoning, answer = split_response(response)
+                finished_flags = continuation_ids.eq(
+                    teacher_tokenizer.eos_token_id
+                ).any(dim=1).tolist()
+                for prompt, response, finished in zip(batch_prompts, responses, finished_flags):
+                    # 隐藏原始文件保留空占位用于断点续跑；最终文件不会保存空回复。
+                    reasoning, answer = split_response(response) if finished else ("", "")
                     sample = {
                         "conversations": prompt + [{
                             "role": "assistant",
@@ -241,15 +257,42 @@ if __name__ == "__main__":
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # 再次读取最终文件，确保每个 Prompt 恰好对应一条 Teacher 响应。
-    with response_path.open("r", encoding="utf-8") as file:
-        generated_count = sum(1 for line in file if line.strip())
-    if generated_count != len(prompts):
-        raise RuntimeError(
-            f"Teacher 响应数量不一致: prompts={len(prompts)}, responses={generated_count}"
+    if not generation_complete:
+        # 原始文件必须与 Prompt 一一对应；合并到最终文件时只写入完整有效样本。
+        with raw_path.open("r", encoding="utf-8") as file:
+            generated_count = sum(1 for line in file if line.strip())
+        if generated_count != len(prompts):
+            raise RuntimeError(
+                f"Teacher 响应数量不一致: prompts={len(prompts)}, responses={generated_count}"
+            )
+
+        temporary_path = response_path.with_suffix(response_path.suffix + ".tmp")
+        valid_count = 0
+        with raw_path.open("r", encoding="utf-8") as source_file, \
+                temporary_path.open("w", encoding="utf-8") as output_file:
+            for line in source_file:
+                if not line.strip():
+                    continue
+                sample = json.loads(line)
+                response = sample["conversations"][-1]
+                if (response.get("content") or "").strip():
+                    output_file.write(line)
+                    valid_count += 1
+        temporary_path.replace(response_path)
+        complete_path.write_text(
+            json.dumps(
+                {"total_prompts": len(prompts), "valid_samples": valid_count},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
         )
+        raw_path.unlink()
+        metadata = {"total_prompts": len(prompts), "valid_samples": valid_count}
+
     Logger(
-        f"Teacher 响应数据已完整: {response_path} ({generated_count}/{len(prompts)})",
+        f"Teacher 响应数据已完整: {response_path} "
+        f"(有效 {metadata['valid_samples']}/{metadata['total_prompts']})",
         level="info",
     )
     if args.generate_only:
@@ -263,6 +306,10 @@ if __name__ == "__main__":
     tokenizer = AutoTokenizer.from_pretrained(args.student_model_path)
     student = MiniMindLlamaForCausalLM.from_pretrained(args.student_model_path).to(device).train()
     dataset = SeqDistillDataset(response_path, tokenizer, max_length=args.max_seq_len)
+    Logger(
+        f"有效蒸馏样本: {dataset.valid_samples}/{dataset.total_samples}",
+        level="info",
+    )
     loader = DataLoader(
         dataset, batch_size=args.batch_size, shuffle=True,
         collate_fn=SeqDistillCollator(tokenizer.pad_token_id), num_workers=args.num_workers,

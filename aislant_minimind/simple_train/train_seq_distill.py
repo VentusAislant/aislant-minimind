@@ -87,6 +87,11 @@ def shard_path(data_path, rank):
     return data_path.with_name(f".{data_path.name}.rank{rank}.jsonl")
 
 
+def completion_path(data_path):
+    """记录全部 Prompt 已尝试完成，避免过滤后因样本变少而被误判为未完成。"""
+    return data_path.with_name(f".{data_path.name}.complete.json")
+
+
 def validate_seq_file(path, prompts, start_index=0, expected_count=None):
     """检查响应文件与对应 Prompt 是否逐条一致，并返回有效样本数。"""
     if not path.exists():
@@ -152,13 +157,21 @@ if __name__ == "__main__":
 
     ranges = [rank_range(len(prompts), current_rank, world_size) for current_rank in range(world_size)]
     shard_paths = [shard_path(args.seq_data_path, current_rank) for current_rank in range(world_size)]
+    complete_path = completion_path(args.seq_data_path)
 
     # 兼容之前单卡生成的部分最终文件：首次切换多卡时把已有响应迁移到对应分片。
     generation_complete = False
     if is_main:
-        final_count = validate_seq_file(args.seq_data_path, prompts)
-        generation_complete = final_count == len(prompts)
-        if final_count and not generation_complete and not any(path.exists() for path in shard_paths):
+        if complete_path.exists() and args.seq_data_path.exists():
+            metadata = json.loads(complete_path.read_text(encoding="utf-8"))
+            if metadata.get("total_prompts") != len(prompts):
+                raise ValueError(
+                    "已有蒸馏数据使用了不同的 max_samples，请更换 seq_data_path"
+                )
+            generation_complete = True
+
+        final_count = 0 if generation_complete else validate_seq_file(args.seq_data_path, prompts)
+        if final_count and not any(path.exists() for path in shard_paths):
             shard_files = [path.open("w", encoding="utf-8") for path in shard_paths]
             try:
                 with args.seq_data_path.open("r", encoding="utf-8") as source_file:
@@ -247,12 +260,17 @@ if __name__ == "__main__":
                             pad_token_id=teacher_tokenizer.pad_token_id,
                             eos_token_id=teacher_tokenizer.eos_token_id,
                         )
+                    continuation_ids = generated[:, inputs.input_ids.shape[1]:]
                     responses = teacher_tokenizer.batch_decode(
-                        generated[:, inputs.input_ids.shape[1]:],
+                        continuation_ids,
                         skip_special_tokens=True,
                     )
-                    for prompt, response in zip(batch_prompts, responses):
-                        reasoning, answer = split_response(response)
+                    finished_flags = continuation_ids.eq(
+                        teacher_tokenizer.eos_token_id
+                    ).any(dim=1).tolist()
+                    for prompt, response, finished in zip(batch_prompts, responses, finished_flags):
+                        # 没有自然生成 EOS 的回复属于长度截断样本，保留空占位以维持索引对齐。
+                        reasoning, answer = split_response(response) if finished else ("", "")
                         sample = {
                             "conversations": prompt + [{
                                 "role": "assistant",
@@ -275,6 +293,7 @@ if __name__ == "__main__":
         # rank 0 按 rank 顺序合并连续分片，因此最终顺序与原始 Prompt 完全一致。
         if is_main:
             temporary_path = args.seq_data_path.with_suffix(args.seq_data_path.suffix + ".tmp")
+            valid_count = 0
             with temporary_path.open("w", encoding="utf-8") as output_file:
                 for current_rank, path in enumerate(shard_paths):
                     start, end = ranges[current_rank]
@@ -290,9 +309,22 @@ if __name__ == "__main__":
                         )
                     with path.open("r", encoding="utf-8") as shard_file:
                         for line in shard_file:
-                            if line.strip():
+                            if not line.strip():
+                                continue
+                            sample = json.loads(line)
+                            response = sample["conversations"][-1]
+                            if (response.get("content") or "").strip():
                                 output_file.write(line)
+                                valid_count += 1
             temporary_path.replace(args.seq_data_path)
+            complete_path.write_text(
+                json.dumps(
+                    {"total_prompts": len(prompts), "valid_samples": valid_count},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             for path in shard_paths:
                 path.unlink()
 
@@ -300,10 +332,10 @@ if __name__ == "__main__":
             dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
 
     if is_main:
-        generated_count = validate_seq_file(args.seq_data_path, prompts)
+        metadata = json.loads(complete_path.read_text(encoding="utf-8"))
         Logger(
             f"Teacher 响应数据已完整: {args.seq_data_path} "
-            f"({generated_count}/{len(prompts)})",
+            f"(有效 {metadata['valid_samples']}/{metadata['total_prompts']})",
             level="info",
         )
 
@@ -326,6 +358,11 @@ if __name__ == "__main__":
     # 4. 数据、优化器与学习率
     dataset = SeqDistillDataset(args.seq_data_path, tokenizer, max_length=args.max_seq_len)
     collator = SeqDistillCollator(tokenizer.pad_token_id)
+    if is_main:
+        Logger(
+            f"有效蒸馏样本: {dataset.valid_samples}/{dataset.total_samples}",
+            level="info",
+        )
     sampler = DistributedSampler(
         dataset,
         num_replicas=world_size,
