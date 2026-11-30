@@ -93,7 +93,8 @@ def execute_tool(name, args):
         return None
 
 # ======== 多轮 Rollout ========
-def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256,
+                   max_prompt_len=512, thinking_ratio=0.5, device="cuda"):
     all_outputs = []
     prompt_ids = None
     response_ids = []
@@ -105,7 +106,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
     for turn in range(max_turns):
         context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=open_thinking)
         if prompt_ids is None:
-            prompt_ids = tokenizer(context, add_special_tokens=False)["input_ids"]
+            prompt_ids = tokenizer(context, add_special_tokens=False)["input_ids"][-max_prompt_len:]
         input_ids = torch.tensor([prompt_ids + response_ids], device=device)
         rollout_result = rollout_engine.rollout(
             prompt_ids=input_ids,
@@ -161,7 +162,8 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
     prompt_ids = prompt_ids or []
     return final_output, final_context, prompt_ids, response_ids, response_mask, response_old_logps, list(all_outputs), unfinished
 
-def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_gen, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda"):
+def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_gen, max_turns=3,
+                  max_new_tokens=256, max_prompt_len=512, thinking_ratio=0.5, device="cuda"):
     all_completions = []
     all_contexts = []
     all_prompt_ids = []
@@ -173,7 +175,10 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     for messages, tools in zip(messages_batch, tools_batch):
         for _ in range(num_gen):
             msgs_copy = [dict(m) for m in messages]
-            completion, context, prompt_ids, response_ids, response_mask, response_old_logps, turn_outputs, unfinished = rollout_single(rollout_engine, tokenizer, msgs_copy, tools, max_turns, max_new_tokens, thinking_ratio, device)
+            completion, context, prompt_ids, response_ids, response_mask, response_old_logps, turn_outputs, unfinished = rollout_single(
+                rollout_engine, tokenizer, msgs_copy, tools, max_turns, max_new_tokens,
+                max_prompt_len, thinking_ratio, device
+            )
             all_completions.append(completion)
             all_contexts.append(context)
             all_prompt_ids.append(prompt_ids)
@@ -252,7 +257,7 @@ if __name__ == "__main__":
     parser.add_argument("--model_path", type=str, required=True, help="SFT 模型 Hugging Face 目录")
     parser.add_argument("--output_dir", type=Path, default=Path("outputs/simple_agent_single"))
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数")
-    parser.add_argument("--batch_size", type=int, default=2, help="批次大小")
+    parser.add_argument("--batch_size", type=int, default=1, help="每张卡的批次大小")
     parser.add_argument("--learning_rate", type=float, default=3e-7, help="学习率")
     parser.add_argument("--dtype", type=str, default="bfloat16", help="数据类型 bfloat16/float16")
     parser.add_argument("--num_workers", type=int, default=8, help="数据加载线程数")
@@ -260,9 +265,9 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--policy_sync_interval", type=int, default=10, help="SGLang rollout 模型权重同步间隔")
-    parser.add_argument('--max_seq_len', default=1024, type=int, help="最大序列长度")
-    parser.add_argument("--max_gen_len", type=int, default=768, help="单次最大生成长度")
-    parser.add_argument("--max_total_len", type=int, default=2500, help="训练侧最终总长度上界")
+    parser.add_argument('--max_seq_len', default=512, type=int, help="Agent 初始 prompt 最大长度")
+    parser.add_argument("--max_gen_len", type=int, default=128, help="每轮工具调用的最大生成长度")
+    parser.add_argument("--max_total_len", type=int, default=1024, help="训练时 prompt 与多轮回复的总长度上限")
     parser.add_argument("--data_path", type=str, required=True, help="Agent RL 数据路径")
     parser.add_argument("--num_generations", type=int, default=4, help="每个prompt生成数量")
     parser.add_argument("--beta", type=float, default=0.1, help="KL散度惩罚系数")
@@ -360,7 +365,11 @@ if __name__ == "__main__":
             gt_batch = batch['gt']
 
             with torch.no_grad():
-                completions, contexts, prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch, turn_outputs_batch, unfinished_batch = rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, args.num_generations, max_turns=3, max_new_tokens=args.max_gen_len, thinking_ratio=args.thinking_ratio, device=args.device)
+                completions, contexts, prompt_ids_batch, response_ids_batch, response_masks_batch, response_old_logps_batch, turn_outputs_batch, unfinished_batch = rollout_batch(
+                    rollout_engine, tokenizer, messages_batch, tools_batch, args.num_generations,
+                    max_turns=3, max_new_tokens=args.max_gen_len, max_prompt_len=args.max_seq_len,
+                    thinking_ratio=args.thinking_ratio, device=args.device
+                )
 
             prompts = [tokenizer.apply_chat_template(m, tokenize=False, add_generation_prompt=True, tools=t) for m, t in zip(messages_batch, tools_batch)]
             packed_samples = []
